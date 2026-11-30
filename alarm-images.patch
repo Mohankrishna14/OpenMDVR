@@ -1,0 +1,2975 @@
+diff --git a/api/app/routers/alarms.py b/api/app/routers/alarms.py
+index 5653ce6..7036306 100644
+--- a/api/app/routers/alarms.py
++++ b/api/app/routers/alarms.py
+@@ -19,14 +19,14 @@ from datetime import datetime, timedelta, timezone
+ 
+ import httpx
+ from botocore.exceptions import ClientError
+-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
++from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+ from psycopg import AsyncConnection
+ from psycopg.errors import InsufficientPrivilege
+ 
+ from .. import db as db_module
+ from ..config import Settings
+ from ..deps import get_db, get_settings_dep, require_non_driver
+-from ..schemas import AlarmOut, AlarmVideoClipOut
++from ..schemas import AlarmMediaOut, AlarmOut, AlarmVideoClipOut
+ from ..security import TokenClaims
+ from ..storage import StorageNotConfigured, generate_signed_url
+ 
+@@ -325,3 +325,71 @@ async def get_alarm_clip(
+     if device_row is None:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "no clip has been requested for this alarm yet")
+     return await _clip_out(conn, settings, request.app.state.pool, clip_id)
++
++
++# --- Alarm media (photos / audio / video uploaded by ADAS/DSM terminals) ----
++#
++# device-server writes alarm_media (migration 0056); the API only reads it.
++# alarm_media has its own RLS policy by tenant, so a media id or alarm id of
++# another tenant simply returns nothing (404), same as everywhere else.
++
++# Only these are ever served inline to a browser: they are what the camera
++# produces and what the device server verified from the file's own bytes.
++# Everything else (raw H.264, text, unknown) is a download, never rendered.
++_INLINE_MEDIA_TYPES = frozenset({"image/jpeg", "image/png", "audio/wav"})
++
++
++@router.get("/{alarm_id}/media", response_model=list[AlarmMediaOut])
++async def list_alarm_media(
++    alarm_id: uuid.UUID,
++    conn: AsyncConnection = Depends(get_db),
++    _: TokenClaims = Depends(require_non_driver),
++) -> list[AlarmMediaOut]:
++    rows = await (
++        await conn.execute(
++            """SELECT id, kind, file_name, content_type, size_bytes, created_at
++               FROM alarm_media
++               WHERE alarm_id = %s
++               ORDER BY created_at, file_name""",
++            (alarm_id,),
++        )
++    ).fetchall()
++    return [
++        AlarmMediaOut(
++            id=r[0],
++            kind=r[1],
++            file_name=r[2],
++            content_type=r[3],
++            size_bytes=r[4],
++            created_at=r[5].isoformat(),
++        )
++        for r in rows
++    ]
++
++
++@router.get("/{alarm_id}/media/{media_id}/content")
++async def get_alarm_media_content(
++    alarm_id: uuid.UUID,
++    media_id: uuid.UUID,
++    conn: AsyncConnection = Depends(get_db),
++    _: TokenClaims = Depends(require_non_driver),
++) -> Response:
++    row = await (
++        await conn.execute(
++            "SELECT content_type, file_name, data FROM alarm_media WHERE id = %s AND alarm_id = %s",
++            (media_id, alarm_id),
++        )
++    ).fetchone()
++    if row is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "media not found")
++    content_type, file_name, data = row
++    headers = {
++        "Cache-Control": "private, max-age=3600",
++        "X-Content-Type-Options": "nosniff",
++    }
++    if content_type in _INLINE_MEDIA_TYPES:
++        return Response(content=bytes(data), media_type=content_type, headers=headers)
++    # The name comes from the device: keep only a safe subset in the header.
++    safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in file_name)[:100] or "attachment"
++    headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
++    return Response(content=bytes(data), media_type="application/octet-stream", headers=headers)
+diff --git a/api/app/schemas.py b/api/app/schemas.py
+index a9cdb8c..03ba255 100644
+--- a/api/app/schemas.py
++++ b/api/app/schemas.py
+@@ -718,6 +718,19 @@ class RouteHistoryEvent(BaseModel):
+     has_video_clip: bool
+ 
+ 
++class AlarmMediaOut(BaseModel):
++    """One photo/audio/video file the terminal uploaded as evidence of an
++    alarm (alarm_media, migration 0056). The bytes are fetched separately from
++    GET /alarms/{alarm_id}/media/{id}/content."""
++
++    id: uuid.UUID
++    kind: Literal["picture", "audio", "video", "text", "other"]
++    file_name: str
++    content_type: str
++    size_bytes: int
++    created_at: str
++
++
+ class RouteHistoryReport(BaseModel):
+     device_id: uuid.UUID
+     date_from: str
+diff --git a/api/tests/test_alarm_media.py b/api/tests/test_alarm_media.py
+new file mode 100644
+index 0000000..b5dd616
+--- /dev/null
++++ b/api/tests/test_alarm_media.py
+@@ -0,0 +1,83 @@
++"""GET /alarms/{id}/media and .../content -- photos/video uploaded by
++ADAS/DSM terminals (alarm_media, migration 0056). Written by device-server
++(bypass); the API only reads, scoped by tenant through RLS."""
++import uuid
++
++import pytest
++
++from conftest import login, auth_header
++
++pytestmark = pytest.mark.asyncio
++
++JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 60
++
++
++async def _alarm_with_media(pool, tenant_id, device_id, *, content_type="image/jpeg", kind="picture", data=JPEG, name="00_64_6402_0_x.jpg"):
++    from app import db as db_module
++
++    async with db_module.tenant_scoped_connection(pool, tenant_id=None, bypass=True) as conn:
++        alarm_id = (
++            await (
++                await conn.execute(
++                    "SELECT insert_alarm(%s, %s, now(), 'dms_phone_call', 'warning')", (tenant_id, device_id)
++                )
++            ).fetchone()
++        )[0]
++        media_id = (
++            await (
++                await conn.execute(
++                    """INSERT INTO alarm_media (tenant_id, device_id, alarm_id, alarm_time, kind, file_name, content_type, size_bytes, data)
++                       VALUES (%s, %s, %s, now(), %s, %s, %s, %s, %s) RETURNING id""",
++                    (tenant_id, device_id, alarm_id, kind, name, content_type, len(data), data),
++                )
++            ).fetchone()
++        )[0]
++    return alarm_id, media_id
++
++
++async def test_list_and_fetch_picture(client, two_tenants, pool):
++    a = two_tenants["a"]
++    alarm_id, media_id = await _alarm_with_media(pool, a["tenant_id"], a["device_id"])
++    token = await login(client, a["email"])
++
++    resp = await client.get(f"/alarms/{alarm_id}/media", headers=auth_header(token))
++    assert resp.status_code == 200
++    items = resp.json()
++    assert [i["id"] for i in items] == [str(media_id)]
++    assert items[0]["kind"] == "picture" and items[0]["size_bytes"] == len(JPEG)
++
++    resp = await client.get(f"/alarms/{alarm_id}/media/{media_id}/content", headers=auth_header(token))
++    assert resp.status_code == 200
++    assert resp.headers["content-type"] == "image/jpeg"
++    assert resp.content == JPEG
++    assert resp.headers["x-content-type-options"] == "nosniff"
++
++
++async def test_other_tenant_cannot_see_media(client, two_tenants, pool):
++    a, b = two_tenants["a"], two_tenants["b"]
++    alarm_id, media_id = await _alarm_with_media(pool, a["tenant_id"], a["device_id"])
++    token = await login(client, b["email"])
++
++    resp = await client.get(f"/alarms/{alarm_id}/media", headers=auth_header(token))
++    assert resp.status_code == 200 and resp.json() == []
++    resp = await client.get(f"/alarms/{alarm_id}/media/{media_id}/content", headers=auth_header(token))
++    assert resp.status_code == 404
++
++
++async def test_non_image_is_download_only(client, two_tenants, pool):
++    a = two_tenants["a"]
++    alarm_id, media_id = await _alarm_with_media(
++        pool, a["tenant_id"], a["device_id"], content_type="text/html", kind="other",
++        data=b"<script>alert(1)</script>", name='evil"<name>.html',
++    )
++    token = await login(client, a["email"])
++    resp = await client.get(f"/alarms/{alarm_id}/media/{media_id}/content", headers=auth_header(token))
++    assert resp.status_code == 200
++    assert resp.headers["content-type"] == "application/octet-stream"
++    assert resp.headers["content-disposition"].startswith("attachment;")
++    assert '"<' not in resp.headers["content-disposition"]
++
++
++async def test_requires_auth(client):
++    resp = await client.get(f"/alarms/{uuid.uuid4()}/media")
++    assert resp.status_code in (401, 403)
+diff --git a/device-server/cmd/server/main.go b/device-server/cmd/server/main.go
+index 51241cb..a17a444 100644
+--- a/device-server/cmd/server/main.go
++++ b/device-server/cmd/server/main.go
+@@ -12,6 +12,8 @@ import (
+ 	"golang.org/x/sync/errgroup"
+ 
+ 	"github.com/openmdvr/openmdvr/device-server/internal/alarmclip"
++	"github.com/openmdvr/openmdvr/device-server/internal/alarmmedia"
++	"github.com/openmdvr/openmdvr/device-server/internal/attachment"
+ 	"github.com/openmdvr/openmdvr/device-server/internal/commands"
+ 	"github.com/openmdvr/openmdvr/device-server/internal/config"
+ 	"github.com/openmdvr/openmdvr/device-server/internal/db"
+@@ -110,6 +112,22 @@ func main() {
+ 	})
+ 	alarmClips := alarmclip.New(pool, gt06Dispatcher, storageClient)
+ 
++	// Alarm attachment server: photos/video that ADAS/DSM cameras (T/JSATL
++	// 12-2017) upload after a 0x9208 instruction; stored in alarm_media.
++	var mediaSrv *attachment.Server
++	if cfg.AlarmMediaListenAddr != "" {
++		mediaReg := attachment.NewMemoryRegistry()
++		mediaSvc := alarmmedia.New(pool, mediaReg, alarmmedia.Config{
++			PublicHost: cfg.PublicIP,
++			PublicPort: cfg.AlarmMediaPublicPort,
++		})
++		jt808server.SetEvidenceRequester(mediaSvc)
++		mediaSrv = attachment.New(attachment.Config{
++			MaxFileBytes: cfg.AlarmMediaMaxBytes,
++			MaxConns:     cfg.AlarmMediaMaxConnections,
++		}, mediaReg, mediaSvc, nil)
++	}
++
+ 	// Automatic clip request when a camera event (0x95) arrives -- see
+ 	// gt06server.ClipRequester/alarmclip.Bridge.RequestClipForAlarm. A setter
+ 	// (not a gt06server.New parameter) because alarmClips needs
+@@ -210,6 +228,26 @@ func main() {
+ 		}
+ 	})
+ 
++	if mediaSrv != nil {
++		g.Go(func() error {
++			ln, err := net.Listen("tcp", cfg.AlarmMediaListenAddr)
++			if err != nil {
++				return err
++			}
++			log.Printf("alarm-media: listening on %s (ADAS/DSM alarm photo/video upload, advertised as %s:%d)",
++				cfg.AlarmMediaListenAddr, cfg.PublicIP, cfg.AlarmMediaPublicPort)
++			errCh := make(chan error, 1)
++			go func() { errCh <- mediaSrv.Serve(ln) }()
++			select {
++			case <-gctx.Done():
++				mediaSrv.Close()
++				return nil
++			case err := <-errCh:
++				return err
++			}
++		})
++	}
++
+ 	if err := g.Wait(); err != nil && ctx.Err() == nil {
+ 		liveMeter.Close(10 * time.Second) // log.Fatalf does not run deferred calls
+ 		log.Fatalf("server: %v", err)
+diff --git a/device-server/internal/alarmmedia/alarmmedia.go b/device-server/internal/alarmmedia/alarmmedia.go
+new file mode 100644
+index 0000000..4f1a745
+--- /dev/null
++++ b/device-server/internal/alarmmedia/alarmmedia.go
+@@ -0,0 +1,151 @@
++// Package alarmmedia ties the pieces of the alarm evidence flow together:
++//
++//  1. jt808server records an ADAS/DSM alarm and calls RequestEvidence;
++//  2. RequestEvidence remembers the alarm in the attachment registry and sends
++//     the terminal a 0x9208 telling it where to upload its photos/video;
++//  3. internal/attachment receives the upload and calls Save, which stores the
++//     file in alarm_media for the dashboard.
++package alarmmedia
++
++import (
++	"bytes"
++	"context"
++	"encoding/hex"
++	"fmt"
++	"log"
++	"path"
++	"strings"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgxpool"
++
++	"github.com/openmdvr/openmdvr/device-server/internal/attachment"
++	"github.com/openmdvr/openmdvr/device-server/internal/db"
++	"github.com/openmdvr/openmdvr/device-server/internal/jsatl"
++	"github.com/openmdvr/openmdvr/device-server/internal/session"
++)
++
++// Config of the service.
++type Config struct {
++	// PublicHost / PublicPort: where the terminal must connect to upload
++	// (reachable from the terminal's own network, like the JT1078 address).
++	PublicHost string
++	PublicPort uint16
++	// Window is how long after the instruction an upload is accepted.
++	Window time.Duration
++}
++
++// Service implements jt808server.EvidenceRequester and attachment.Store.
++type Service struct {
++	pool *pgxpool.Pool
++	reg  *attachment.MemoryRegistry
++	cfg  Config
++}
++
++// New creates the service; reg must be the registry given to attachment.New.
++func New(pool *pgxpool.Pool, reg *attachment.MemoryRegistry, cfg Config) *Service {
++	if cfg.Window <= 0 {
++		cfg.Window = 15 * time.Minute
++	}
++	return &Service{pool: pool, reg: reg, cfg: cfg}
++}
++
++type ref struct {
++	tenantID, deviceID, alarmID uuid.UUID
++	alarmTime                   time.Time
++}
++
++// AlarmNumber is the 32 byte number the platform assigns to an alarm: the
++// 32 hex digits of its UUID.
++func AlarmNumber(id uuid.UUID) [32]byte {
++	var n [32]byte
++	hex.Encode(n[:], id[:])
++	return n
++}
++
++// RequestEvidence implements jt808server.EvidenceRequester. It never blocks
++// the connection loop for long and never fails the location report: problems
++// are logged.
++func (s *Service) RequestEvidence(_ context.Context, sess *session.Session, alarmID uuid.UUID, alarmTime time.Time, a jsatl.AlarmInfo) {
++	if a.Sign.Attachments == 0 {
++		return // nothing to upload (alarm without media configured on the camera)
++	}
++	num := AlarmNumber(alarmID)
++	s.reg.Add(attachment.Expectation{
++		AlarmNumber: string(num[:]),
++		Phone:       sess.TerminalID,
++		Ref:         ref{tenantID: sess.TenantID, deviceID: sess.DeviceID, alarmID: alarmID, alarmTime: alarmTime},
++		Expires:     time.Now().Add(s.cfg.Window),
++	})
++	body, err := jsatl.UploadInstruction(s.cfg.PublicHost, s.cfg.PublicPort, a.Sign.Raw, num)
++	if err != nil {
++		log.Printf("alarmmedia: building 0x9208 for alarm %s: %v", alarmID, err)
++		return
++	}
++	if err := sess.SendActive(jsatl.MsgUploadInstruction, body, 5*time.Second); err != nil {
++		log.Printf("alarmmedia: sending 0x9208 to terminal=%s: %v", sess.TerminalID, err)
++		return
++	}
++	log.Printf("alarmmedia: asked terminal=%s to upload %d attachment(s) of alarm %s to %s:%d",
++		sess.TerminalID, a.Sign.Attachments, alarmID, s.cfg.PublicHost, s.cfg.PublicPort)
++}
++
++// Save implements attachment.Store.
++func (s *Service) Save(ctx context.Context, e attachment.Expectation, f attachment.File) error {
++	r, ok := e.Ref.(ref)
++	if !ok {
++		return fmt.Errorf("alarmmedia: unexpected registry entry")
++	}
++	kind := kindName(f.Type)
++	ctype := contentType(f.Name, f.Type, f.Data)
++	name := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
++	if len(name) > 100 {
++		name = name[len(name)-100:]
++	}
++	err := db.WithBypass(ctx, s.pool, func(ctx context.Context, tx pgx.Tx) error {
++		return db.InsertAlarmMedia(ctx, tx, r.tenantID, r.deviceID, r.alarmID, r.alarmTime, kind, name, ctype, f.Data)
++	})
++	if err != nil {
++		return err
++	}
++	log.Printf("alarmmedia: stored %s (%s, %d bytes) for alarm %s", name, kind, len(f.Data), r.alarmID)
++	return nil
++}
++
++func kindName(t byte) string {
++	switch t {
++	case attachment.FilePicture:
++		return "picture"
++	case attachment.FileAudio:
++		return "audio"
++	case attachment.FileVideo:
++		return "video"
++	case attachment.FileText:
++		return "text"
++	}
++	return "other"
++}
++
++// contentType prefers what the bytes say over what the name or the terminal
++// claims: the API serves this value back to browsers.
++func contentType(name string, t byte, data []byte) string {
++	switch {
++	case bytes.HasPrefix(data, []byte{0xff, 0xd8, 0xff}):
++		return "image/jpeg"
++	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
++		return "image/png"
++	case bytes.HasPrefix(data, []byte("RIFF")) && len(data) > 12 && string(data[8:12]) == "WAVE":
++		return "audio/wav"
++	}
++	switch t {
++	case attachment.FilePicture:
++		return "image/jpeg"
++	case attachment.FileAudio:
++		return "audio/wav"
++	case attachment.FileVideo:
++		return "video/h264"
++	}
++	return "application/octet-stream"
++}
+diff --git a/device-server/internal/attachment/frame.go b/device-server/internal/attachment/frame.go
+new file mode 100644
+index 0000000..dbcc258
+--- /dev/null
++++ b/device-server/internal/attachment/frame.go
+@@ -0,0 +1,258 @@
++// Package attachment implements the "alarm attachment server" of
++// T/JSATL 12-2017 section 4.6: the terminal opens a second TCP connection to
++// the address given in message 0x9208 and uploads the photos / audio / video
++// recorded around an ADAS or DSM alarm.
++//
++// Two kinds of packets share that connection:
++//
++//   - signalling packets: normal JT/T 808 frames (0x7E ... 0x7E, escaped,
++//     XOR checksum) with the 2013 header;
++//   - file stream packets: NOT framed with 0x7E; they start with the four
++//     bytes 0x30 0x31 0x63 0x64, then a 50 byte file name, a 4 byte offset,
++//     a 4 byte length and the data (Table 4-26).
++//
++// The package only needs the standard library.
++package attachment
++
++import (
++	"bufio"
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++)
++
++// Message IDs used on the attachment connection.
++const (
++	MsgGeneralResponse  uint16 = 0x8001
++	MsgTerminalGeneral  uint16 = 0x0001
++	MsgAttachmentInfo   uint16 = 0x1210
++	MsgFileInfo         uint16 = 0x1211
++	MsgFileComplete     uint16 = 0x1212
++	MsgFileCompleteResp uint16 = 0x9212
++)
++
++const (
++	flag        = 0x7e
++	streamMagic = "\x30\x31\x63\x64"
++	// streamHeaderLen: magic(4) + name(50) + offset(4) + length(4).
++	streamHeaderLen = 62
++	// MaxStreamPayload bounds the data of one stream packet (spec: 64 KiB).
++	MaxStreamPayload = 1 << 20
++	maxSignalLen     = 64 << 10
++)
++
++// Signal is a decoded JT/T 808 frame.
++type Signal struct {
++	MsgID  uint16
++	Phone  string // 12 BCD digits
++	Serial uint16
++	Body   []byte
++}
++
++// Stream is one file data packet.
++type Stream struct {
++	Name   string
++	Offset uint32
++	Data   []byte
++}
++
++// Packet is what ReadPacket returns: exactly one of Signal and Stream is set.
++type Packet struct {
++	Signal *Signal
++	Stream *Stream
++}
++
++// ReadPacket reads the next signalling or stream packet.
++func ReadPacket(r *bufio.Reader) (*Packet, error) {
++	for {
++		b, err := r.ReadByte()
++		if err != nil {
++			return nil, err
++		}
++		switch b {
++		case flag:
++			buf, err := readFrame(r)
++			if err != nil {
++				return nil, err
++			}
++			if len(buf) == 0 { // "7e 7e": the closing flag of the previous frame
++				continue
++			}
++			s, err := decodeSignal(buf)
++			if err != nil {
++				return nil, err
++			}
++			return &Packet{Signal: s}, nil
++		case streamMagic[0]:
++			st, err := readStream(r)
++			if err != nil {
++				return nil, err
++			}
++			return &Packet{Stream: st}, nil
++		default:
++			return nil, fmt.Errorf("attachment: unexpected byte 0x%02x between packets", b)
++		}
++	}
++}
++
++func readFrame(r *bufio.Reader) ([]byte, error) {
++	var raw []byte
++	for {
++		c, err := r.ReadByte()
++		if err != nil {
++			return nil, err
++		}
++		if c == flag {
++			return unescape(raw)
++		}
++		if len(raw) >= maxSignalLen {
++			return nil, errors.New("attachment: signalling frame too long")
++		}
++		raw = append(raw, c)
++	}
++}
++
++func unescape(raw []byte) ([]byte, error) {
++	out := make([]byte, 0, len(raw))
++	for i := 0; i < len(raw); i++ {
++		if raw[i] != 0x7d {
++			out = append(out, raw[i])
++			continue
++		}
++		i++
++		if i >= len(raw) {
++			return nil, errors.New("attachment: dangling escape byte")
++		}
++		switch raw[i] {
++		case 0x01:
++			out = append(out, 0x7d)
++		case 0x02:
++			out = append(out, 0x7e)
++		default:
++			return nil, fmt.Errorf("attachment: bad escape 0x7d 0x%02x", raw[i])
++		}
++	}
++	return out, nil
++}
++
++func escape(b []byte) []byte {
++	out := make([]byte, 0, len(b)+8)
++	for _, c := range b {
++		switch c {
++		case 0x7d:
++			out = append(out, 0x7d, 0x01)
++		case 0x7e:
++			out = append(out, 0x7d, 0x02)
++		default:
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
++func xor(b []byte) byte {
++	var x byte
++	for _, c := range b {
++		x ^= c
++	}
++	return x
++}
++
++func decodeSignal(buf []byte) (*Signal, error) {
++	// header(12) + checksum(1)
++	if len(buf) < 13 {
++		return nil, errors.New("attachment: signalling frame too short")
++	}
++	if xor(buf[:len(buf)-1]) != buf[len(buf)-1] {
++		return nil, errors.New("attachment: bad checksum")
++	}
++	buf = buf[:len(buf)-1]
++	props := binary.BigEndian.Uint16(buf[2:4])
++	bodyLen := int(props & 0x03ff)
++	hdr := 12
++	if props&(1<<13) != 0 { // sub-packaged: total + index
++		hdr += 4
++	}
++	if len(buf) < hdr+bodyLen {
++		return nil, errors.New("attachment: body shorter than declared")
++	}
++	phone := make([]byte, 0, 12)
++	for _, c := range buf[4:10] {
++		phone = append(phone, '0'+c>>4, '0'+c&0x0f)
++	}
++	return &Signal{
++		MsgID:  binary.BigEndian.Uint16(buf[0:2]),
++		Phone:  string(phone),
++		Serial: binary.BigEndian.Uint16(buf[10:12]),
++		Body:   append([]byte(nil), buf[hdr:hdr+bodyLen]...),
++	}, nil
++}
++
++func readStream(r *bufio.Reader) (*Stream, error) {
++	hdr := make([]byte, streamHeaderLen-1) // first byte already consumed
++	if _, err := io.ReadFull(r, hdr); err != nil {
++		return nil, err
++	}
++	if !bytes.Equal(hdr[:3], []byte(streamMagic[1:])) {
++		return nil, errors.New("attachment: bad stream frame header")
++	}
++	name := hdr[3:53]
++	if i := bytes.IndexByte(name, 0); i >= 0 {
++		name = name[:i]
++	}
++	off := binary.BigEndian.Uint32(hdr[53:57])
++	n := binary.BigEndian.Uint32(hdr[57:61])
++	if n > MaxStreamPayload {
++		return nil, fmt.Errorf("attachment: stream payload of %d bytes is too large", n)
++	}
++	data := make([]byte, n)
++	if _, err := io.ReadFull(r, data); err != nil {
++		return nil, err
++	}
++	return &Stream{Name: string(name), Offset: off, Data: data}, nil
++}
++
++// EncodeSignal builds a complete 0x7E-framed JT/T 808-2013 message.
++func EncodeSignal(msgID uint16, phone string, serial uint16, body []byte) ([]byte, error) {
++	if len(body) > 0x3ff {
++		return nil, errors.New("attachment: signalling body too long")
++	}
++	if len(phone) > 12 {
++		return nil, errors.New("attachment: phone longer than 12 digits")
++	}
++	for len(phone) < 12 {
++		phone = "0" + phone
++	}
++	h := make([]byte, 12, 12+len(body)+1)
++	binary.BigEndian.PutUint16(h[0:2], msgID)
++	binary.BigEndian.PutUint16(h[2:4], uint16(len(body)))
++	for i := 0; i < 6; i++ {
++		hi, lo := phone[2*i]-'0', phone[2*i+1]-'0'
++		if hi > 9 || lo > 9 {
++			return nil, errors.New("attachment: phone is not numeric")
++		}
++		h[4+i] = hi<<4 | lo
++	}
++	binary.BigEndian.PutUint16(h[10:12], serial)
++	h = append(h, body...)
++	h = append(h, xor(h))
++	out := append([]byte{flag}, escape(h)...)
++	return append(out, flag), nil
++}
++
++// EncodeStream builds one file data packet (used by tests and the simulator).
++func EncodeStream(name string, offset uint32, data []byte) ([]byte, error) {
++	if len(name) > 50 {
++		return nil, errors.New("attachment: file name longer than 50 bytes")
++	}
++	b := make([]byte, 0, streamHeaderLen+len(data))
++	b = append(b, streamMagic...)
++	nm := make([]byte, 50)
++	copy(nm, name)
++	b = append(b, nm...)
++	b = binary.BigEndian.AppendUint32(b, offset)
++	b = binary.BigEndian.AppendUint32(b, uint32(len(data)))
++	return append(b, data...), nil
++}
+diff --git a/device-server/internal/attachment/ranges.go b/device-server/internal/attachment/ranges.go
+new file mode 100644
+index 0000000..ba8b23d
+--- /dev/null
++++ b/device-server/internal/attachment/ranges.go
+@@ -0,0 +1,86 @@
++package attachment
++
++import (
++	"sort"
++	"sync"
++	"time"
++)
++
++// span is a byte range [off, off+n).
++type span struct{ off, n uint32 }
++
++// ranges tracks which parts of a file have arrived.
++type ranges struct{ s []span }
++
++// add records [off, off+n) as received, merging overlapping or adjacent spans.
++func (r *ranges) add(off, n uint32) {
++	if n == 0 {
++		return
++	}
++	r.s = append(r.s, span{off, n})
++	sort.Slice(r.s, func(i, j int) bool { return r.s[i].off < r.s[j].off })
++	out := r.s[:1]
++	for _, x := range r.s[1:] {
++		last := &out[len(out)-1]
++		if uint64(x.off) <= uint64(last.off)+uint64(last.n) {
++			if e := uint64(x.off) + uint64(x.n); e > uint64(last.off)+uint64(last.n) {
++				last.n = uint32(e - uint64(last.off))
++			}
++			continue
++		}
++		out = append(out, x)
++	}
++	r.s = out
++}
++
++// gaps returns the parts of [0,size) not received yet.
++func (r *ranges) gaps(size uint32) []span {
++	var g []span
++	var pos uint32
++	for _, x := range r.s {
++		if x.off > pos {
++			g = append(g, span{pos, x.off - pos})
++		}
++		if e := x.off + x.n; e > pos {
++			pos = e
++		}
++	}
++	if pos < size {
++		g = append(g, span{pos, size - pos})
++	}
++	return g
++}
++
++// MemoryRegistry is a Registry that keeps pending uploads in memory until they
++// expire. It is safe for concurrent use.
++type MemoryRegistry struct {
++	mu sync.Mutex
++	m  map[string]Expectation
++}
++
++// NewMemoryRegistry returns an empty registry.
++func NewMemoryRegistry() *MemoryRegistry {
++	return &MemoryRegistry{m: map[string]Expectation{}}
++}
++
++// Add registers an expectation (replacing one with the same alarm number) and
++// drops expired entries.
++func (r *MemoryRegistry) Add(e Expectation) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	now := time.Now()
++	for k, v := range r.m {
++		if !v.Expires.IsZero() && now.After(v.Expires) {
++			delete(r.m, k)
++		}
++	}
++	r.m[e.AlarmNumber] = e
++}
++
++// Lookup implements Registry.
++func (r *MemoryRegistry) Lookup(n string) (Expectation, bool) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	e, ok := r.m[n]
++	return e, ok
++}
+diff --git a/device-server/internal/attachment/server.go b/device-server/internal/attachment/server.go
+new file mode 100644
+index 0000000..cf2ea75
+--- /dev/null
++++ b/device-server/internal/attachment/server.go
+@@ -0,0 +1,350 @@
++package attachment
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/binary"
++	"errors"
++	"io"
++	"log/slog"
++	"net"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// File types of Table 4-25.
++const (
++	FilePicture byte = 0
++	FileAudio   byte = 1
++	FileVideo   byte = 2
++	FileText    byte = 3
++	FileOther   byte = 4
++)
++
++// Expectation is what the platform knows about an alarm whose attachments it
++// asked the terminal to upload with 0x9208. The server accepts an upload only
++// if its 32 byte alarm number matches one of these, so nobody who can reach
++// the port can attach files to arbitrary alarms.
++type Expectation struct {
++	AlarmNumber string // 32 characters sent in 0x9208
++	Phone       string // terminal phone number the instruction went to
++	Ref         any    // opaque to this package, handed back to the Store
++	Expires     time.Time
++}
++
++// Registry resolves alarm numbers to expectations.
++type Registry interface {
++	Lookup(alarmNumber string) (Expectation, bool)
++}
++
++// File is a completely received attachment.
++type File struct {
++	Name string
++	Type byte
++	Data []byte
++}
++
++// Store persists received files.
++type Store interface {
++	Save(ctx context.Context, exp Expectation, f File) error
++}
++
++// Config of the attachment server.
++type Config struct {
++	MaxFileBytes int           // refuse files larger than this (default 32 MiB)
++	IdleTimeout  time.Duration // close silent connections (default 60 s)
++	MaxConns     int           // simultaneous connections (default 64)
++}
++
++func (c *Config) defaults() {
++	if c.MaxFileBytes <= 0 {
++		c.MaxFileBytes = 32 << 20
++	}
++	if c.IdleTimeout <= 0 {
++		c.IdleTimeout = 60 * time.Second
++	}
++	if c.MaxConns <= 0 {
++		c.MaxConns = 64
++	}
++}
++
++// Server accepts attachment connections.
++type Server struct {
++	cfg   Config
++	reg   Registry
++	store Store
++	log   *slog.Logger
++
++	mu     sync.Mutex
++	ln     net.Listener
++	conns  map[net.Conn]struct{}
++	closed bool
++	wg     sync.WaitGroup
++}
++
++// New creates a server. log may be nil.
++func New(cfg Config, reg Registry, store Store, log *slog.Logger) *Server {
++	cfg.defaults()
++	if log == nil {
++		log = slog.New(slog.NewTextHandler(io.Discard, nil))
++	}
++	return &Server{cfg: cfg, reg: reg, store: store, log: log, conns: map[net.Conn]struct{}{}}
++}
++
++// Serve accepts connections on ln until Close is called.
++func (s *Server) Serve(ln net.Listener) error {
++	s.mu.Lock()
++	if s.closed {
++		s.mu.Unlock()
++		return net.ErrClosed
++	}
++	s.ln = ln
++	s.mu.Unlock()
++	for {
++		c, err := ln.Accept()
++		if err != nil {
++			s.mu.Lock()
++			closed := s.closed
++			s.mu.Unlock()
++			if closed {
++				return nil
++			}
++			return err
++		}
++		s.mu.Lock()
++		if s.closed || len(s.conns) >= s.cfg.MaxConns {
++			s.mu.Unlock()
++			s.log.Warn("attachment: connection refused", "remote", c.RemoteAddr())
++			_ = c.Close()
++			continue
++		}
++		s.conns[c] = struct{}{}
++		s.wg.Add(1)
++		s.mu.Unlock()
++		go func() {
++			defer s.wg.Done()
++			s.handle(c)
++			s.mu.Lock()
++			delete(s.conns, c)
++			s.mu.Unlock()
++		}()
++	}
++}
++
++// Close stops accepting, drops open connections and waits for the handlers.
++func (s *Server) Close() {
++	s.mu.Lock()
++	s.closed = true
++	if s.ln != nil {
++		_ = s.ln.Close()
++	}
++	for c := range s.conns {
++		_ = c.Close()
++	}
++	s.mu.Unlock()
++	s.wg.Wait()
++}
++
++type upload struct {
++	typ  byte
++	size uint32
++	buf  []byte
++	got  ranges
++}
++
++type connState struct {
++	s      *Server
++	c      net.Conn
++	log    *slog.Logger
++	serial atomic.Uint32
++	exp    *Expectation
++	phone  string
++	files  map[string]*upload
++}
++
++func (s *Server) handle(c net.Conn) {
++	defer c.Close()
++	st := &connState{s: s, c: c, files: map[string]*upload{},
++		log: s.log.With("remote", c.RemoteAddr().String())}
++	r := bufio.NewReaderSize(c, 128<<10)
++	for {
++		_ = c.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
++		p, err := ReadPacket(r)
++		if err != nil {
++			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
++				st.log.Info("attachment: connection ended", "err", err)
++			}
++			return
++		}
++		if p.Signal != nil {
++			err = st.signal(p.Signal)
++		} else {
++			err = st.stream(p.Stream)
++		}
++		if err != nil {
++			st.log.Warn("attachment: closing connection", "err", err)
++			return
++		}
++	}
++}
++
++func (st *connState) send(msgID uint16, body []byte) error {
++	frame, err := EncodeSignal(msgID, st.phone, uint16(st.serial.Add(1)), body)
++	if err != nil {
++		return err
++	}
++	_ = st.c.SetWriteDeadline(time.Now().Add(10 * time.Second))
++	_, err = st.c.Write(frame)
++	return err
++}
++
++// general answers with 0x8001; result: 0 ok, 1 failed, 2 bad message, 3 unsupported.
++func (st *connState) general(m *Signal, result byte) error {
++	b := make([]byte, 5)
++	binary.BigEndian.PutUint16(b[0:2], m.Serial)
++	binary.BigEndian.PutUint16(b[2:4], m.MsgID)
++	b[4] = result
++	return st.send(MsgGeneralResponse, b)
++}
++
++func trimField(b []byte) string {
++	return strings.TrimRight(string(b), "\x00 ")
++}
++
++func (st *connState) signal(m *Signal) error {
++	st.phone = m.Phone
++	switch m.MsgID {
++	case 0x0002: // heartbeat
++		return st.general(m, 0)
++	case MsgTerminalGeneral:
++		return nil
++	case MsgAttachmentInfo:
++		return st.attachmentInfo(m)
++	case MsgFileInfo:
++		return st.fileInfo(m)
++	case MsgFileComplete:
++		return st.fileComplete(m)
++	}
++	return st.general(m, 3)
++}
++
++func (st *connState) attachmentInfo(m *Signal) error {
++	if len(m.Body) < 57 {
++		_ = st.general(m, 2)
++		return errors.New("0x1210 too short")
++	}
++	num := trimField(m.Body[23:55])
++	exp, ok := st.s.reg.Lookup(num)
++	if !ok || (!exp.Expires.IsZero() && time.Now().After(exp.Expires)) {
++		_ = st.general(m, 1)
++		return errors.New("upload for an unknown or expired alarm number")
++	}
++	if exp.Phone != "" && strings.TrimLeft(exp.Phone, "0") != strings.TrimLeft(m.Phone, "0") {
++		_ = st.general(m, 1)
++		return errors.New("alarm number belongs to another terminal")
++	}
++	st.exp = &exp
++	st.log = st.log.With("alarm", num, "phone", m.Phone)
++	st.log.Info("attachment: upload started", "files", m.Body[56])
++	return st.general(m, 0)
++}
++
++// parseNamed reads <len><name><type><size>, the layout of 0x1211 and 0x1212.
++func parseNamed(b []byte) (name string, typ byte, size uint32, err error) {
++	if len(b) < 1 || len(b) < 1+int(b[0])+5 {
++		return "", 0, 0, errors.New("short file message")
++	}
++	k := int(b[0])
++	name = string(b[1 : 1+k])
++	typ = b[1+k]
++	size = binary.BigEndian.Uint32(b[2+k : 6+k])
++	return name, typ, size, nil
++}
++
++func (st *connState) fileInfo(m *Signal) error {
++	if st.exp == nil {
++		_ = st.general(m, 1)
++		return errors.New("0x1211 before 0x1210")
++	}
++	name, typ, size, err := parseNamed(m.Body)
++	if err != nil {
++		_ = st.general(m, 2)
++		return err
++	}
++	if int64(size) > int64(st.s.cfg.MaxFileBytes) {
++		_ = st.general(m, 1)
++		return errors.New("file larger than the configured limit")
++	}
++	if len(st.files) >= 32 {
++		_ = st.general(m, 1)
++		return errors.New("too many files on one connection")
++	}
++	st.files[name] = &upload{typ: typ, size: size, buf: make([]byte, size)}
++	return st.general(m, 0)
++}
++
++func (st *connState) stream(p *Stream) error {
++	u, ok := st.files[p.Name]
++	if !ok {
++		return errors.New("data for a file that was not announced")
++	}
++	end := uint64(p.Offset) + uint64(len(p.Data))
++	if end > uint64(u.size) {
++		return errors.New("data beyond the announced file size")
++	}
++	copy(u.buf[p.Offset:], p.Data)
++	u.got.add(p.Offset, uint32(len(p.Data)))
++	return nil
++}
++
++func (st *connState) fileComplete(m *Signal) error {
++	name, typ, _, err := parseNamed(m.Body)
++	if err != nil {
++		_ = st.general(m, 2)
++		return err
++	}
++	u, ok := st.files[name]
++	if !ok {
++		_ = st.general(m, 1)
++		return errors.New("0x1212 for a file that was not announced")
++	}
++	gaps := u.got.gaps(u.size)
++	if len(gaps) > 0 {
++		st.log.Info("attachment: asking for retransmission", "file", name, "gaps", len(gaps))
++		return st.send(MsgFileCompleteResp, completeResp(name, typ, 1, gaps))
++	}
++	if u.size > 0 {
++		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		err = st.s.store.Save(ctx, *st.exp, File{Name: name, Type: u.typ, Data: u.buf})
++		cancel()
++		if err != nil {
++			st.log.Error("attachment: saving failed", "file", name, "err", err)
++			return st.send(MsgFileCompleteResp, completeResp(name, typ, 1, nil))
++		}
++	}
++	st.log.Info("attachment: file stored", "file", name, "bytes", u.size)
++	delete(st.files, name)
++	return st.send(MsgFileCompleteResp, completeResp(name, typ, 0, nil))
++}
++
++func completeResp(name string, typ, result byte, gaps []span) []byte {
++	if len(gaps) > 255 {
++		gaps = gaps[:255]
++	}
++	var b bytes.Buffer
++	b.WriteByte(byte(len(name)))
++	b.WriteString(name)
++	b.WriteByte(typ)
++	b.WriteByte(result)
++	b.WriteByte(byte(len(gaps)))
++	for _, g := range gaps {
++		var x [8]byte
++		binary.BigEndian.PutUint32(x[0:4], g.off)
++		binary.BigEndian.PutUint32(x[4:8], g.n)
++		b.Write(x[:])
++	}
++	return b.Bytes()
++}
+diff --git a/device-server/internal/attachment/server_test.go b/device-server/internal/attachment/server_test.go
+new file mode 100644
+index 0000000..5fb6911
+--- /dev/null
++++ b/device-server/internal/attachment/server_test.go
+@@ -0,0 +1,272 @@
++package attachment
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/binary"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++const testAlarm = "0123456789abcdef0123456789abcdef"
++
++type memStore struct {
++	mu    sync.Mutex
++	files map[string][]byte
++	refs  []any
++}
++
++func (m *memStore) Save(_ context.Context, e Expectation, f File) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.files == nil {
++		m.files = map[string][]byte{}
++	}
++	m.files[f.Name] = append([]byte(nil), f.Data...)
++	m.refs = append(m.refs, e.Ref)
++	return nil
++}
++
++func (m *memStore) get(n string) ([]byte, bool) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	b, ok := m.files[n]
++	return b, ok
++}
++
++func start(t *testing.T) (addr string, st *memStore, reg *MemoryRegistry) {
++	t.Helper()
++	reg = NewMemoryRegistry()
++	reg.Add(Expectation{AlarmNumber: testAlarm, Phone: "377077392614", Ref: "alarm-1",
++		Expires: time.Now().Add(time.Minute)})
++	st = &memStore{}
++	srv := New(Config{MaxFileBytes: 1 << 20, IdleTimeout: 5 * time.Second}, reg, st, nil)
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	go srv.Serve(ln)
++	t.Cleanup(srv.Close)
++	return ln.Addr().String(), st, reg
++}
++
++type client struct {
++	t *testing.T
++	c net.Conn
++	r *bufio.Reader
++	n uint16
++}
++
++func dial(t *testing.T, addr string) *client {
++	c, err := net.Dial("tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { c.Close() })
++	return &client{t: t, c: c, r: bufio.NewReader(c)}
++}
++
++func (c *client) sig(id uint16, body []byte) {
++	c.n++
++	f, err := EncodeSignal(id, "377077392614", c.n, body)
++	if err != nil {
++		c.t.Fatal(err)
++	}
++	c.c.Write(f)
++}
++
++func (c *client) stream(name string, off uint32, d []byte) {
++	f, _ := EncodeStream(name, off, d)
++	c.c.Write(f)
++}
++
++func (c *client) read() *Signal {
++	c.c.SetReadDeadline(time.Now().Add(3 * time.Second))
++	p, err := ReadPacket(c.r)
++	if err != nil {
++		c.t.Fatal(err)
++	}
++	if p.Signal == nil {
++		c.t.Fatal("expected signal")
++	}
++	return p.Signal
++}
++
++func info1210(alarm string) []byte {
++	b := make([]byte, 57)
++	copy(b[0:7], "MC20201")
++	copy(b[23:55], alarm)
++	b[56] = 1
++	return b
++}
++
++func named(name string, typ byte, size uint32) []byte {
++	b := []byte{byte(len(name))}
++	b = append(b, name...)
++	b = append(b, typ)
++	return binary.BigEndian.AppendUint32(b, size)
++}
++
++func expectOK(t *testing.T, s *Signal, forMsg uint16) {
++	t.Helper()
++	if s.MsgID != MsgGeneralResponse || len(s.Body) != 5 ||
++		binary.BigEndian.Uint16(s.Body[2:4]) != forMsg || s.Body[4] != 0 {
++		t.Fatalf("expected OK reply to 0x%04x, got %+v", forMsg, s)
++	}
++}
++
++func TestFullUploadWithRetransmission(t *testing.T) {
++	addr, store, _ := start(t)
++	c := dial(t, addr)
++
++	name := "00_64_6402_0_" + testAlarm + ".jpg"
++	data := make([]byte, 150_000)
++	for i := range data {
++		data[i] = byte(i * 7)
++	}
++
++	c.sig(MsgAttachmentInfo, info1210(testAlarm))
++	expectOK(t, c.read(), MsgAttachmentInfo)
++	c.sig(MsgFileInfo, named(name, FilePicture, uint32(len(data))))
++	expectOK(t, c.read(), MsgFileInfo)
++
++	// first and third chunk only: the middle one is lost
++	c.stream(name, 0, data[:65536])
++	c.stream(name, 131072, data[131072:])
++	c.sig(MsgFileComplete, named(name, FilePicture, uint32(len(data))))
++	r := c.read()
++	if r.MsgID != MsgFileCompleteResp {
++		t.Fatalf("got 0x%04x", r.MsgID)
++	}
++	k := int(r.Body[0])
++	if r.Body[1+k+1] != 1 || r.Body[1+k+2] != 1 {
++		t.Fatalf("want retransmit request, body %x", r.Body)
++	}
++	off := binary.BigEndian.Uint32(r.Body[1+k+3:])
++	n := binary.BigEndian.Uint32(r.Body[1+k+7:])
++	if off != 65536 || n != 131072-65536 {
++		t.Fatalf("gap %d+%d", off, n)
++	}
++	if _, ok := store.get(name); ok {
++		t.Fatal("stored an incomplete file")
++	}
++
++	c.stream(name, off, data[off:off+n])
++	c.sig(MsgFileComplete, named(name, FilePicture, uint32(len(data))))
++	r = c.read()
++	if r.MsgID != MsgFileCompleteResp || r.Body[1+k+1] != 0 || r.Body[1+k+2] != 0 {
++		t.Fatalf("want success, body %x", r.Body)
++	}
++	got, ok := store.get(name)
++	if !ok || !bytes.Equal(got, data) {
++		t.Fatal("file not stored intact")
++	}
++	if store.refs[0] != "alarm-1" {
++		t.Fatalf("ref %v", store.refs[0])
++	}
++}
++
++func TestUnknownAlarmIsRefusedAndClosed(t *testing.T) {
++	addr, _, _ := start(t)
++	c := dial(t, addr)
++	c.sig(MsgAttachmentInfo, info1210("ffffffffffffffffffffffffffffffff"))
++	r := c.read()
++	if r.Body[4] != 1 {
++		t.Fatalf("result %d", r.Body[4])
++	}
++	c.c.SetReadDeadline(time.Now().Add(2 * time.Second))
++	if _, err := ReadPacket(c.r); err == nil {
++		t.Fatal("connection should be closed")
++	}
++}
++
++func TestWrongTerminalIsRefused(t *testing.T) {
++	addr, _, _ := start(t)
++	c := dial(t, addr)
++	f, _ := EncodeSignal(MsgAttachmentInfo, "000000000001", 1, info1210(testAlarm))
++	c.c.Write(f)
++	if r := c.read(); r.Body[4] != 1 {
++		t.Fatalf("result %d", r.Body[4])
++	}
++}
++
++func TestFileInfoBeforeAttachmentInfoAndOversize(t *testing.T) {
++	addr, _, _ := start(t)
++	c := dial(t, addr)
++	c.sig(MsgFileInfo, named("a.jpg", 0, 10))
++	if r := c.read(); r.Body[4] != 1 {
++		t.Fatal("0x1211 without 0x1210 must fail")
++	}
++	c = dial(t, addr)
++	c.sig(MsgAttachmentInfo, info1210(testAlarm))
++	expectOK(t, c.read(), MsgAttachmentInfo)
++	c.sig(MsgFileInfo, named("big.h264", FileVideo, 5<<20))
++	if r := c.read(); r.Body[4] != 1 {
++		t.Fatal("oversize must fail")
++	}
++}
++
++func TestStreamBeyondAnnouncedSizeClosesConnection(t *testing.T) {
++	addr, _, _ := start(t)
++	c := dial(t, addr)
++	c.sig(MsgAttachmentInfo, info1210(testAlarm))
++	expectOK(t, c.read(), MsgAttachmentInfo)
++	c.sig(MsgFileInfo, named("a.jpg", 0, 10))
++	expectOK(t, c.read(), MsgFileInfo)
++	c.stream("a.jpg", 5, make([]byte, 20))
++	c.c.SetReadDeadline(time.Now().Add(2 * time.Second))
++	if _, err := ReadPacket(c.r); err == nil {
++		t.Fatal("connection should be closed")
++	}
++}
++
++func TestExpiredExpectation(t *testing.T) {
++	addr, _, reg := start(t)
++	reg.Add(Expectation{AlarmNumber: testAlarm, Expires: time.Now().Add(-time.Second)})
++	c := dial(t, addr)
++	c.sig(MsgAttachmentInfo, info1210(testAlarm))
++	if r := c.read(); r.Body[4] != 1 {
++		t.Fatal("expired alarm accepted")
++	}
++}
++
++func TestFrameRoundTripWithEscapes(t *testing.T) {
++	body := []byte{0x7e, 0x7d, 0x01, 0x7e, 0x00}
++	f, err := EncodeSignal(0x1234, "13800138000", 9, body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p, err := ReadPacket(bufio.NewReader(bytes.NewReader(f)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := p.Signal
++	if s.MsgID != 0x1234 || s.Serial != 9 || s.Phone != "013800138000" || !bytes.Equal(s.Body, body) {
++		t.Fatalf("%+v", s)
++	}
++	f[3] ^= 0xff // corrupt
++	if _, err := ReadPacket(bufio.NewReader(bytes.NewReader(f))); err == nil {
++		t.Fatal("corruption not detected")
++	}
++}
++
++func TestRanges(t *testing.T) {
++	var r ranges
++	r.add(10, 10)
++	r.add(0, 5)
++	r.add(5, 5)  // adjacent: merges all into 0..20
++	r.add(15, 2) // contained
++	if g := r.gaps(30); len(g) != 1 || g[0] != (span{20, 10}) {
++		t.Fatalf("%v", g)
++	}
++	if g := r.gaps(20); len(g) != 0 {
++		t.Fatalf("%v", g)
++	}
++	var e ranges
++	if g := e.gaps(7); len(g) != 1 || g[0] != (span{0, 7}) {
++		t.Fatalf("%v", g)
++	}
++}
+diff --git a/device-server/internal/config/config.go b/device-server/internal/config/config.go
+index fb9b4b5..1231546 100644
+--- a/device-server/internal/config/config.go
++++ b/device-server/internal/config/config.go
+@@ -148,6 +148,19 @@ type Config struct {
+ 	R2AccessKey string
+ 	R2SecretKey string
+ 	R2Bucket    string
++
++	// --- Alarm attachment server (T/JSATL 12-2017 section 4.6) ---
++
++	// AlarmMediaListenAddr is where cameras upload the photos/video of an
++	// ADAS/DSM alarm after receiving 0x9208. Empty disables the feature.
++	AlarmMediaListenAddr string
++	// AlarmMediaPublicPort is the port advertised to the camera in 0x9208
++	// (differs from the listen port behind a port-forward).
++	AlarmMediaPublicPort uint16
++	// AlarmMediaMaxBytes caps one received file.
++	AlarmMediaMaxBytes int
++	// AlarmMediaMaxConnections: same rule as MaxConnections for JT808.
++	AlarmMediaMaxConnections int
+ }
+ 
+ func Load() (Config, error) {
+@@ -188,6 +201,11 @@ func Load() (Config, error) {
+ 		R2AccessKey: os.Getenv("R2_ACCESS_KEY"),
+ 		R2SecretKey: os.Getenv("R2_SECRET_KEY"),
+ 		R2Bucket:    os.Getenv("R2_BUCKET"),
++
++		AlarmMediaListenAddr:     getEnv("ALARM_MEDIA_LISTEN_ADDR", ":8084"),
++		AlarmMediaPublicPort:     uint16(getEnvInt("ALARM_MEDIA_PUBLIC_PORT", 8084)),
++		AlarmMediaMaxBytes:       getEnvInt("ALARM_MEDIA_MAX_BYTES", 32<<20),
++		AlarmMediaMaxConnections: getEnvInt("ALARM_MEDIA_MAX_CONNECTIONS", 64),
+ 	}
+ 	if cfg.PGPassword == "" {
+ 		return Config{}, fmt.Errorf("config: APP_USER_PASSWORD is not set")
+diff --git a/device-server/internal/db/media.go b/device-server/internal/db/media.go
+new file mode 100644
+index 0000000..a2f542f
+--- /dev/null
++++ b/device-server/internal/db/media.go
+@@ -0,0 +1,48 @@
++package db
++
++import (
++	"context"
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++)
++
++// InsertAlarmWithDetails is InsertAlarm plus the JSON `details` of the alarm
++// (speed, level, position... as reported by the terminal). detailsJSON must be
++// valid JSON text or empty (stored as NULL).
++func InsertAlarmWithDetails(ctx context.Context, tx pgx.Tx, tenantID, deviceID uuid.UUID, t time.Time, alarmType, severity, detailsJSON string) (uuid.UUID, error) {
++	if err := requireDurableCommit(ctx, tx); err != nil {
++		return uuid.Nil, err
++	}
++	var details *string
++	if detailsJSON != "" {
++		details = &detailsJSON
++	}
++	var id uuid.UUID
++	err := tx.QueryRow(ctx,
++		`SELECT insert_alarm($1, $2, $3, $4, $5::alarm_severity, $6::jsonb, NULL)`,
++		tenantID, deviceID, t, alarmType, severity, details,
++	).Scan(&id)
++	if err != nil {
++		return uuid.Nil, fmt.Errorf("db: insert_alarm (%s): %w", alarmType, err)
++	}
++	return id, nil
++}
++
++// InsertAlarmMedia stores one file the terminal uploaded as evidence of an
++// alarm (migration 0056). A retransmitted file (same alarm and name) is
++// ignored, so the call is idempotent. It must run inside WithBypass: only the
++// device server writes this table.
++func InsertAlarmMedia(ctx context.Context, tx pgx.Tx, tenantID, deviceID, alarmID uuid.UUID, alarmTime time.Time, kind, fileName, contentType string, data []byte) error {
++	_, err := tx.Exec(ctx, `
++		INSERT INTO alarm_media (tenant_id, device_id, alarm_id, alarm_time, kind, file_name, content_type, size_bytes, data)
++		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
++		ON CONFLICT (alarm_id, file_name) DO NOTHING`,
++		tenantID, deviceID, alarmID, alarmTime, kind, fileName, contentType, len(data), data)
++	if err != nil {
++		return fmt.Errorf("db: insert alarm_media (%s): %w", fileName, err)
++	}
++	return nil
++}
+diff --git a/device-server/internal/jsatl/jsatl.go b/device-server/internal/jsatl/jsatl.go
+new file mode 100644
+index 0000000..1472a12
+--- /dev/null
++++ b/device-server/internal/jsatl/jsatl.go
+@@ -0,0 +1,276 @@
++// Package jsatl implements the parts of the Jiangsu group standard
++// T/JSATL 12-2017 ("active safety intelligent prevention and control system",
++// the so called "Su-biao" extension of JT/T 808-2013) that OpenMDVR needs to
++// show ADAS/DSM alarm evidence in the dashboard:
++//
++//   - the extended additional information of a 0x0200 location report
++//     (ID 0x64 = ADAS alarm, ID 0x65 = DSM driver-monitoring alarm), Tables
++//     4-14 .. 4-17 of the standard;
++//   - the alarm attachment upload instruction 0x9208 (Table 4-21).
++//
++// It deliberately depends on the Go standard library only and shares no code
++// with the third-party JT808 codec used by the rest of the server: the byte
++// layouts below were written straight from the standard so they can be
++// tested independently (see jsatl_test.go and the Python simulator in
++// device-server/testclient).
++package jsatl
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"time"
++)
++
++// Additional-information IDs of a 0x0200 report defined by the standard.
++const (
++	InfoADAS = 0x64
++	InfoDSM  = 0x65
++)
++
++// MsgUploadInstruction is the ID of the "alarm attachment upload instruction"
++// message the platform sends to the terminal (Table 4-21).
++const MsgUploadInstruction uint16 = 0x9208
++
++// alarmInfoLen is the fixed length of both the ADAS (Table 4-15) and the DSM
++// (Table 4-17) additional information: 31 bytes of alarm data plus the
++// 16-byte alarm identification number (Table 4-16).
++const alarmInfoLen = 47
++
++// baseBodyLen is the length of the mandatory part of a 0x0200 body (alarm
++// flags, status, latitude, longitude, altitude, speed, direction, time); the
++// additional information items follow it.
++const baseBodyLen = 28
++
++// AlarmSign is the 16-byte "alarm identification number" (Table 4-16). The
++// terminal builds it; the platform must echo it unchanged in 0x9208 and the
++// terminal repeats it in 0x1210, which is how an upload is tied to an alarm.
++type AlarmSign struct {
++	TerminalID  string    // 7 bytes, upper case letters and digits
++	Time        time.Time // device time (GMT+8)
++	Serial      uint8     // serial number of the alarm at the same instant
++	Attachments uint8     // number of attachments the terminal will upload
++	Raw         [16]byte  // exact bytes as sent by the terminal
++}
++
++// AlarmInfo is one decoded ADAS or DSM alarm of a 0x0200 report.
++type AlarmInfo struct {
++	System string // "adas" or "dms"
++
++	AlarmID uint32 // sequence number of the alarm (not unique per type)
++	Flag    uint8  // 0 = n/a, 1 = start, 2 = end
++	Type    uint8  // alarm/event type, meaning depends on System
++	Level   uint8  // 1 or 2
++
++	// ADAS only (valid for specific alarm types, see the standard).
++	FrontSpeedKmh uint8
++	FrontDistance uint8 // 100 ms units
++	DeviationType uint8
++	RoadSignType  uint8
++	RoadSignData  uint8
++	// DSM only: 1..10, valid when Type is fatigue.
++	FatigueLevel uint8
++
++	SpeedKmh    uint8
++	AltitudeM   uint16
++	Latitude    float64
++	Longitude   float64
++	Time        time.Time // UTC, converted from the device's GMT+8
++	VehicleBits uint16
++	Sign        AlarmSign
++}
++
++// Name returns the alarm_type string stored in the alarms table.
++func (a AlarmInfo) Name() string {
++	if a.System == "adas" {
++		switch a.Type {
++		case 0x01:
++			return "adas_forward_collision"
++		case 0x02:
++			return "adas_lane_departure"
++		case 0x03:
++			return "adas_vehicle_too_close"
++		case 0x04:
++			return "adas_pedestrian_collision"
++		case 0x05:
++			return "adas_frequent_lane_change"
++		case 0x06:
++			return "adas_road_sign_out_of_limit"
++		case 0x07:
++			return "adas_obstacle"
++		case 0x10:
++			return "adas_road_sign_recognition"
++		case 0x11:
++			return "adas_active_capture"
++		}
++		return fmt.Sprintf("adas_event_0x%02x", a.Type)
++	}
++	switch a.Type {
++	case 0x01:
++		return "dms_fatigue"
++	case 0x02:
++		return "dms_phone_call"
++	case 0x03:
++		return "dms_smoking"
++	case 0x04:
++		return "dms_distracted"
++	case 0x05:
++		return "dms_driver_abnormal"
++	case 0x10:
++		return "dms_auto_capture"
++	case 0x11:
++		return "dms_driver_change"
++	}
++	return fmt.Sprintf("dms_event_0x%02x", a.Type)
++}
++
++// Severity maps the standard's level to the alarm_severity enum of the
++// database: level 2 is critical, level 1 a warning, and plain events
++// (capture, road sign recognition, driver change) are informational.
++func (a AlarmInfo) Severity() string {
++	switch a.Name() {
++	case "adas_road_sign_recognition", "adas_active_capture", "dms_auto_capture", "dms_driver_change":
++		return "info"
++	}
++	if a.Level >= 2 {
++		return "critical"
++	}
++	return "warning"
++}
++
++// IsEnd reports whether this report only closes an alarm that was announced
++// earlier with a start flag (the platform must not create a second alarm).
++func (a AlarmInfo) IsEnd() bool { return a.Flag == 0x02 }
++
++// ParseAlarms extracts every ADAS/DSM alarm found in the additional
++// information of a 0x0200 body (the body, not the whole frame). Items with
++// other IDs are skipped. A malformed item is reported through the returned
++// error together with the alarms decoded before it; the caller may still use
++// those.
++func ParseAlarms(body []byte) ([]AlarmInfo, error) {
++	if len(body) < baseBodyLen {
++		return nil, errors.New("jsatl: 0x0200 body shorter than the mandatory part")
++	}
++	var out []AlarmInfo
++	pos := baseBodyLen
++	for pos+2 <= len(body) {
++		id, n := body[pos], int(body[pos+1])
++		pos += 2
++		if pos+n > len(body) {
++			return out, fmt.Errorf("jsatl: additional info 0x%02x declares %d bytes, only %d left", id, n, len(body)-pos)
++		}
++		data := body[pos : pos+n]
++		pos += n
++		if id != InfoADAS && id != InfoDSM {
++			continue
++		}
++		a, err := parseAlarmInfo(id, data)
++		if err != nil {
++			return out, err
++		}
++		out = append(out, a)
++	}
++	return out, nil
++}
++
++func parseAlarmInfo(id byte, d []byte) (AlarmInfo, error) {
++	if len(d) < alarmInfoLen {
++		return AlarmInfo{}, fmt.Errorf("jsatl: additional info 0x%02x is %d bytes, need %d", id, len(d), alarmInfoLen)
++	}
++	a := AlarmInfo{
++		AlarmID:     binary.BigEndian.Uint32(d[0:4]),
++		Flag:        d[4],
++		Type:        d[5],
++		Level:       d[6],
++		SpeedKmh:    d[12],
++		AltitudeM:   binary.BigEndian.Uint16(d[13:15]),
++		VehicleBits: binary.BigEndian.Uint16(d[29:31]),
++	}
++	if id == InfoADAS {
++		a.System = "adas"
++		a.FrontSpeedKmh = d[7]
++		a.FrontDistance = d[8]
++		a.DeviationType = d[9]
++		a.RoadSignType = d[10]
++		a.RoadSignData = d[11]
++	} else {
++		a.System = "dms"
++		a.FatigueLevel = d[7]
++	}
++	a.Latitude = float64(binary.BigEndian.Uint32(d[15:19])) / 1e6
++	a.Longitude = float64(binary.BigEndian.Uint32(d[19:23])) / 1e6
++	// Bit 2 / bit 3 of the vehicle status word are not used here: the
++	// alarm item carries no hemisphere flags, the location report does.
++	if t, err := bcdTime(d[23:29]); err == nil {
++		a.Time = t
++	}
++	copy(a.Sign.Raw[:], d[31:47])
++	a.Sign.TerminalID = trimTerminalID(d[31:38])
++	if t, err := bcdTime(d[38:44]); err == nil {
++		a.Sign.Time = t
++	}
++	a.Sign.Serial = d[44]
++	a.Sign.Attachments = d[45]
++	return a, nil
++}
++
++func trimTerminalID(b []byte) string {
++	n := len(b)
++	for n > 0 && b[n-1] == 0 {
++		n--
++	}
++	return string(b[:n])
++}
++
++// gmt8 is the fixed time zone of every time field of the standard.
++var gmt8 = time.FixedZone("GMT+8", 8*60*60)
++
++// bcdTime decodes YY-MM-DD-hh-mm-ss in BCD, GMT+8, to UTC.
++func bcdTime(b []byte) (time.Time, error) {
++	if len(b) != 6 {
++		return time.Time{}, errors.New("jsatl: BCD time needs 6 bytes")
++	}
++	v := make([]int, 6)
++	for i, c := range b {
++		hi, lo := int(c>>4), int(c&0x0f)
++		if hi > 9 || lo > 9 {
++			return time.Time{}, errors.New("jsatl: invalid BCD digit")
++		}
++		v[i] = hi*10 + lo
++	}
++	t := time.Date(2000+v[0], time.Month(v[1]), v[2], v[3], v[4], v[5], 0, gmt8)
++	if t.Year() != 2000+v[0] || int(t.Month()) != v[1] || t.Day() != v[2] {
++		return time.Time{}, errors.New("jsatl: BCD time out of range")
++	}
++	return t.UTC(), nil
++}
++
++// UploadInstruction builds the body of message 0x9208 (Table 4-21): it tells
++// the terminal where to connect to upload the attachments of one alarm.
++//
++//	0      BYTE      length k of the server address
++//	1      STRING    server address (IP)
++//	1+k    WORD      TCP port
++//	3+k    WORD      UDP port (0: TCP only)
++//	5+k    BYTE[16]  alarm identification number, as received
++//	21+k   BYTE[32]  alarm number, assigned by the platform
++//	53+k   BYTE[16]  reserved
++//
++// alarmNumber must be exactly 32 bytes; the server uses the 32 hexadecimal
++// characters of the alarm's UUID, which is also how it recognises the upload
++// later.
++func UploadInstruction(host string, tcpPort uint16, sign [16]byte, alarmNumber [32]byte) ([]byte, error) {
++	if len(host) == 0 || len(host) > 255 {
++		return nil, errors.New("jsatl: attachment server address must be 1..255 bytes")
++	}
++	k := len(host)
++	b := make([]byte, 0, 1+k+4+16+32+16)
++	b = append(b, byte(k))
++	b = append(b, host...)
++	b = binary.BigEndian.AppendUint16(b, tcpPort)
++	b = binary.BigEndian.AppendUint16(b, 0)
++	b = append(b, sign[:]...)
++	b = append(b, alarmNumber[:]...)
++	b = append(b, make([]byte, 16)...)
++	return b, nil
++}
+diff --git a/device-server/internal/jsatl/jsatl_test.go b/device-server/internal/jsatl/jsatl_test.go
+new file mode 100644
+index 0000000..761fe7e
+--- /dev/null
++++ b/device-server/internal/jsatl/jsatl_test.go
+@@ -0,0 +1,152 @@
++package jsatl
++
++import (
++	"bytes"
++	"encoding/binary"
++	"testing"
++	"time"
++)
++
++// base0200 returns a mandatory 0x0200 body (28 bytes) with the given time.
++func base0200() []byte {
++	b := make([]byte, 28)
++	binary.BigEndian.PutUint32(b[8:12], 22_000_000)
++	binary.BigEndian.PutUint32(b[12:16], 114_000_000)
++	copy(b[22:28], []byte{0x26, 0x10, 0x29, 0x09, 0x30, 0x15})
++	return b
++}
++
++// alarmItem builds the 47 bytes of an ADAS/DSM additional info.
++func alarmItem(typ, level, flag byte, att byte) []byte {
++	d := make([]byte, 47)
++	binary.BigEndian.PutUint32(d[0:4], 7)
++	d[4], d[5], d[6] = flag, typ, level
++	d[12] = 42
++	binary.BigEndian.PutUint16(d[13:15], 35)
++	binary.BigEndian.PutUint32(d[15:19], 22_543_210)
++	binary.BigEndian.PutUint32(d[19:23], 114_054_321)
++	copy(d[23:29], []byte{0x26, 0x10, 0x29, 0x09, 0x30, 0x15})
++	copy(d[31:38], "MC20201")
++	copy(d[38:44], []byte{0x26, 0x10, 0x29, 0x09, 0x30, 0x15})
++	d[44], d[45] = 3, att
++	return d
++}
++
++func withItem(body []byte, id byte, d []byte) []byte {
++	body = append(body, id, byte(len(d)))
++	return append(body, d...)
++}
++
++func TestParseAlarms(t *testing.T) {
++	body := withItem(base0200(), 0x01, []byte{0, 0, 0, 9}) // unrelated item
++	body = withItem(body, InfoADAS, alarmItem(0x02, 2, 1, 4))
++	body = withItem(body, InfoDSM, alarmItem(0x02, 1, 1, 2))
++
++	al, err := ParseAlarms(body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(al) != 2 {
++		t.Fatalf("got %d alarms", len(al))
++	}
++	a := al[0]
++	if a.System != "adas" || a.Name() != "adas_lane_departure" || a.Severity() != "critical" {
++		t.Errorf("adas: %+v", a)
++	}
++	if al[1].Name() != "dms_phone_call" || al[1].Severity() != "warning" {
++		t.Errorf("dms: %+v", al[1])
++	}
++	if a.AlarmID != 7 || a.SpeedKmh != 42 || a.AltitudeM != 35 {
++		t.Errorf("scalars: %+v", a)
++	}
++	if a.Latitude != 22.54321 || a.Longitude != 114.054321 {
++		t.Errorf("position %v %v", a.Latitude, a.Longitude)
++	}
++	// 26-10-29 09:30:15 GMT+8 == 01:30:15 UTC
++	want := time.Date(2026, 10, 29, 1, 30, 15, 0, time.UTC)
++	if !a.Time.Equal(want) || !a.Sign.Time.Equal(want) {
++		t.Errorf("time %v / %v want %v", a.Time, a.Sign.Time, want)
++	}
++	if a.Sign.TerminalID != "MC20201" || a.Sign.Serial != 3 || a.Sign.Attachments != 4 {
++		t.Errorf("sign %+v", a.Sign)
++	}
++	if !bytes.Equal(a.Sign.Raw[:7], []byte("MC20201")) {
++		t.Errorf("raw sign %x", a.Sign.Raw)
++	}
++}
++
++func TestParseAlarmsEdgeCases(t *testing.T) {
++	if _, err := ParseAlarms(make([]byte, 10)); err == nil {
++		t.Error("short body must fail")
++	}
++	// no extras
++	if al, err := ParseAlarms(base0200()); err != nil || len(al) != 0 {
++		t.Errorf("no extras: %v %v", al, err)
++	}
++	// truncated item
++	body := withItem(base0200(), InfoADAS, alarmItem(1, 1, 1, 0))
++	if _, err := ParseAlarms(body[:len(body)-3]); err == nil {
++		t.Error("truncated item must fail")
++	}
++	// too short alarm item
++	body = withItem(base0200(), InfoDSM, make([]byte, 10))
++	if _, err := ParseAlarms(body); err == nil {
++		t.Error("short alarm item must fail")
++	}
++	// end flag
++	body = withItem(base0200(), InfoDSM, alarmItem(1, 1, 2, 0))
++	al, _ := ParseAlarms(body)
++	if len(al) != 1 || !al[0].IsEnd() {
++		t.Error("end flag")
++	}
++}
++
++func TestInfoSeverityAndUnknownNames(t *testing.T) {
++	a := AlarmInfo{System: "dms", Type: 0x10, Level: 2}
++	if a.Name() != "dms_auto_capture" || a.Severity() != "info" {
++		t.Error(a.Name(), a.Severity())
++	}
++	if (AlarmInfo{System: "adas", Type: 0x7f}).Name() != "adas_event_0x7f" {
++		t.Error("unknown adas")
++	}
++}
++
++func TestBCDTimeRejectsGarbage(t *testing.T) {
++	for _, b := range [][]byte{
++		{0x26, 0x13, 0x01, 0, 0, 0}, // month 13
++		{0x26, 0x02, 0x31, 0, 0, 0}, // 31 Feb
++		{0x2a, 0x01, 0x01, 0, 0, 0}, // not BCD
++		{0x26, 0x01, 0x01, 0, 0},    // short
++	} {
++		if _, err := bcdTime(b); err == nil {
++			t.Errorf("%x accepted", b)
++		}
++	}
++}
++
++func TestUploadInstruction(t *testing.T) {
++	var sign [16]byte
++	copy(sign[:], "MC20201")
++	var num [32]byte
++	copy(num[:], "0123456789abcdef0123456789abcdef")
++	b, err := UploadInstruction("203.110.95.85", 8890, sign, num)
++	if err != nil {
++		t.Fatal(err)
++	}
++	k := len("203.110.95.85")
++	if len(b) != 1+k+4+16+32+16 {
++		t.Fatalf("len %d", len(b))
++	}
++	if int(b[0]) != k || string(b[1:1+k]) != "203.110.95.85" {
++		t.Error("address")
++	}
++	if binary.BigEndian.Uint16(b[1+k:]) != 8890 || binary.BigEndian.Uint16(b[3+k:]) != 0 {
++		t.Error("ports")
++	}
++	if !bytes.Equal(b[5+k:21+k], sign[:]) || !bytes.Equal(b[21+k:53+k], num[:]) {
++		t.Error("sign/number")
++	}
++	if _, err := UploadInstruction("", 1, sign, num); err == nil {
++		t.Error("empty host accepted")
++	}
++}
+diff --git a/device-server/internal/jt808server/alarmext.go b/device-server/internal/jt808server/alarmext.go
+new file mode 100644
+index 0000000..980969c
+--- /dev/null
++++ b/device-server/internal/jt808server/alarmext.go
+@@ -0,0 +1,181 @@
++package jt808server
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"log"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgxpool"
++
++	"github.com/openmdvr/openmdvr/device-server/internal/db"
++	"github.com/openmdvr/openmdvr/device-server/internal/jsatl"
++	"github.com/openmdvr/openmdvr/device-server/internal/session"
++)
++
++// This file adds the T/JSATL 12-2017 ("Su-biao") ADAS/DSM alarms that
++// cameras such as the HL Technologies M09-A / MC202 put in the additional
++// information of a 0x0200 report (IDs 0x64 / 0x65), and the request for their
++// photo / video evidence.
++//
++// The go-jt808 library does not decode those two items, so internal/jsatl
++// parses the raw body of the same message (jtMsg.Body).
++
++// EvidenceRequester is told about every NEW ADAS/DSM alarm once it is
++// committed in the database, and asks the terminal to upload its attachments.
++// It is optional: without one, alarms are still recorded.
++type EvidenceRequester interface {
++	RequestEvidence(ctx context.Context, sess *session.Session, alarmID uuid.UUID, alarmTime time.Time, a jsatl.AlarmInfo)
++}
++
++type requesterBox struct{ r EvidenceRequester }
++
++var evidenceRequester atomic.Pointer[requesterBox]
++
++// SetEvidenceRequester installs the requester. A package level setter keeps the
++// connection loop signatures unchanged; it is called once from main, before
++// the server starts accepting.
++func SetEvidenceRequester(r EvidenceRequester) {
++	evidenceRequester.Store(&requesterBox{r: r})
++}
++
++func currentRequester() EvidenceRequester {
++	if b := evidenceRequester.Load(); b != nil {
++		return b.r
++	}
++	return nil
++}
++
++// A terminal may repeat the alarm item in several consecutive reports while
++// the event lasts; only the first one becomes an alarm.
++const jsatlDedupWindow = 2 * time.Minute
++
++var jsatlSeen = struct {
++	sync.Mutex
++	m map[string]time.Time
++}{m: map[string]time.Time{}}
++
++func firstSighting(deviceID uuid.UUID, a jsatl.AlarmInfo) bool {
++	key := fmt.Sprintf("%s/%s/%d/%d", deviceID, a.System, a.Type, a.AlarmID)
++	now := time.Now()
++	jsatlSeen.Lock()
++	defer jsatlSeen.Unlock()
++	if len(jsatlSeen.m) > 4096 {
++		for k, t := range jsatlSeen.m {
++			if now.Sub(t) > jsatlDedupWindow {
++				delete(jsatlSeen.m, k)
++			}
++		}
++	}
++	if t, ok := jsatlSeen.m[key]; ok && now.Sub(t) < jsatlDedupWindow {
++		return false
++	}
++	jsatlSeen.m[key] = now
++	return true
++}
++
++// forgetJSATL undoes firstSighting for alarms whose database write failed.
++func forgetJSATL(deviceID uuid.UUID, as []jsatl.AlarmInfo) {
++	jsatlSeen.Lock()
++	defer jsatlSeen.Unlock()
++	for _, a := range as {
++		delete(jsatlSeen.m, fmt.Sprintf("%s/%s/%d/%d", deviceID, a.System, a.Type, a.AlarmID))
++	}
++}
++
++// newJSATLAlarms returns the ADAS/DSM alarms of a 0x0200 body that must be
++// recorded: not the "end" markers of an alarm already announced, and not
++// repetitions inside the dedup window. A malformed item is logged and ignored
++// (the rest of the report is still processed by the caller).
++func newJSATLAlarms(deviceID uuid.UUID, terminalID string, body []byte) []jsatl.AlarmInfo {
++	all, err := jsatl.ParseAlarms(body)
++	if err != nil {
++		log.Printf("jt808: ADAS/DSM item of terminal=%s ignored: %v", terminalID, err)
++	}
++	var out []jsatl.AlarmInfo
++	for _, a := range all {
++		if a.IsEnd() || !firstSighting(deviceID, a) {
++			continue
++		}
++		out = append(out, a)
++	}
++	return out
++}
++
++// jsatlDetails is the JSON stored in alarms.details.
++func jsatlDetails(a jsatl.AlarmInfo) string {
++	d := map[string]any{
++		"source":          "jsatl",
++		"system":          a.System,
++		"device_alarm_id": a.AlarmID,
++		"level":           a.Level,
++		"speed_kmh":       a.SpeedKmh,
++		"attachments":     a.Sign.Attachments,
++	}
++	if a.Latitude != 0 || a.Longitude != 0 {
++		d["lat"], d["lon"] = a.Latitude, a.Longitude
++	}
++	if a.System == "dms" && a.FatigueLevel > 0 {
++		d["fatigue_level"] = a.FatigueLevel
++	}
++	if a.System == "adas" && a.FrontDistance > 0 {
++		d["front_distance_100ms"] = a.FrontDistance
++	}
++	b, err := json.Marshal(d)
++	if err != nil {
++		return ""
++	}
++	return string(b)
++}
++
++type recordedJSATL struct {
++	id   uuid.UUID
++	info jsatl.AlarmInfo
++}
++
++// recordJSATLOnly is the fallback for a 0x0200 that go-jt808 could not parse:
++// the ADAS/DSM alarms found in the raw body are still stored (without a
++// position, timestamped with the alarm's own time or, failing that, now) and
++// their evidence requested. It reports whether it handled the message.
++func recordJSATLOnly(ctx context.Context, pool *pgxpool.Pool, sess *session.Session, body []byte) bool {
++	if !sess.Authenticated {
++		return false
++	}
++	as := newJSATLAlarms(sess.DeviceID, sess.TerminalID, body)
++	if len(as) == 0 {
++		return false
++	}
++	times := make([]time.Time, len(as))
++	var recorded []recordedJSATL
++	err := db.WithBypass(ctx, pool, func(ctx context.Context, tx pgx.Tx) error {
++		recorded = recorded[:0]
++		for i, a := range as {
++			times[i] = a.Time
++			if times[i].IsZero() || time.Since(times[i]) > 24*time.Hour || time.Until(times[i]) > time.Hour {
++				times[i] = time.Now().UTC()
++			}
++			id, err := db.InsertAlarmWithDetails(ctx, tx, sess.TenantID, sess.DeviceID, times[i], a.Name(), a.Severity(), jsatlDetails(a))
++			if err != nil {
++				return err
++			}
++			recorded = append(recorded, recordedJSATL{id: id, info: a})
++		}
++		return nil
++	})
++	if err != nil {
++		log.Printf("jt808: storing ADAS/DSM alarms of terminal=%s: %v", sess.TerminalID, err)
++		forgetJSATL(sess.DeviceID, as)
++		return false
++	}
++	if req := currentRequester(); req != nil {
++		for i, r := range recorded {
++			req.RequestEvidence(ctx, sess, r.id, times[i], r.info)
++		}
++	}
++	return true
++}
+diff --git a/device-server/internal/jt808server/alarmext_test.go b/device-server/internal/jt808server/alarmext_test.go
+new file mode 100644
+index 0000000..c79565a
+--- /dev/null
++++ b/device-server/internal/jt808server/alarmext_test.go
+@@ -0,0 +1,68 @@
++package jt808server
++
++import (
++	"encoding/binary"
++	"encoding/json"
++	"testing"
++
++	"github.com/google/uuid"
++)
++
++func dsmBody(alarmID uint32, flag, typ byte) []byte {
++	b := make([]byte, 28)
++	d := make([]byte, 47)
++	binary.BigEndian.PutUint32(d[0:4], alarmID)
++	d[4], d[5], d[6] = flag, typ, 2
++	d[12] = 40
++	copy(d[23:29], []byte{0x26, 0x10, 0x29, 0x09, 0x30, 0x15})
++	copy(d[31:38], "MC20201")
++	d[45] = 1
++	b = append(b, 0x65, byte(len(d)))
++	return append(b, d...)
++}
++
++func TestNewJSATLAlarmsDedupAndEnd(t *testing.T) {
++	dev := uuid.New()
++	if got := newJSATLAlarms(dev, "t", dsmBody(1, 1, 0x02)); len(got) != 1 {
++		t.Fatalf("first report: %d alarms", len(got))
++	}
++	if got := newJSATLAlarms(dev, "t", dsmBody(1, 1, 0x02)); len(got) != 0 {
++		t.Fatal("repeat of the same alarm must be ignored")
++	}
++	if got := newJSATLAlarms(dev, "t", dsmBody(1, 2, 0x02)); len(got) != 0 {
++		t.Fatal("end flag must not create an alarm")
++	}
++	if got := newJSATLAlarms(dev, "t", dsmBody(2, 1, 0x02)); len(got) != 1 {
++		t.Fatal("a new alarm id is a new alarm")
++	}
++	if got := newJSATLAlarms(uuid.New(), "t", dsmBody(1, 1, 0x02)); len(got) != 1 {
++		t.Fatal("other device, same ids: new alarm")
++	}
++}
++
++func TestForgetAllowsResend(t *testing.T) {
++	dev := uuid.New()
++	as := newJSATLAlarms(dev, "t", dsmBody(9, 1, 0x01))
++	forgetJSATL(dev, as)
++	if got := newJSATLAlarms(dev, "t", dsmBody(9, 1, 0x01)); len(got) != 1 {
++		t.Fatal("after a failed write the resend must be accepted")
++	}
++}
++
++func TestMalformedItemIsIgnored(t *testing.T) {
++	b := dsmBody(3, 1, 0x01)
++	if got := newJSATLAlarms(uuid.New(), "t", b[:len(b)-5]); len(got) != 0 {
++		t.Fatal("truncated item must yield nothing")
++	}
++}
++
++func TestDetailsJSON(t *testing.T) {
++	as := newJSATLAlarms(uuid.New(), "t", dsmBody(4, 1, 0x02))
++	var m map[string]any
++	if err := json.Unmarshal([]byte(jsatlDetails(as[0])), &m); err != nil {
++		t.Fatal(err)
++	}
++	if m["system"] != "dms" || m["speed_kmh"].(float64) != 40 || m["source"] != "jsatl" {
++		t.Fatalf("%v", m)
++	}
++}
+diff --git a/device-server/internal/jt808server/handlers.go b/device-server/internal/jt808server/handlers.go
+index 0c26970..f66299a 100644
+--- a/device-server/internal/jt808server/handlers.go
++++ b/device-server/internal/jt808server/handlers.go
+@@ -145,6 +145,11 @@ func handleLocation(ctx context.Context, pool *pgxpool.Pool, sess *session.Sessi
+ 	loc := &model.T0x0200{}
+ 	if err := safeParseLocation(loc, jtMsg); err != nil {
+ 		log.Printf("jt808: unreadable 0x0200 from terminal=%s: %v", sess.TerminalID, err)
++		// The library may reject a report only because of its ADAS/DSM
++		// additional info; the alarm itself is still worth keeping.
++		if recordJSATLOnly(ctx, pool, sess, jtMsg.Body) {
++			return generalRespond(jtMsg, 0), nil
++		}
+ 		return generalRespond(jtMsg, 2), nil // 2 = message error
+ 	}
+ 
+@@ -157,6 +162,10 @@ func handleLocation(ctx context.Context, pool *pgxpool.Pool, sess *session.Sessi
+ 		log.Printf("jt808: %s terminal=%s", tsReason, sess.TerminalID)
+ 	}
+ 	alarms := alarmsFromSignDetails(loc.AlarmSignDetails)
++	// ADAS/DSM alarms (T/JSATL 12-2017, additional info 0x64/0x65) are not
++	// decoded by go-jt808; see alarmext.go.
++	jsAlarms := newJSATLAlarms(sess.DeviceID, sess.TerminalID, jtMsg.Body)
++	var recorded []recordedJSATL
+ 	ignitionOn, powerConnected := deviceStatusFromLocation(loc)
+ 
+ 	err = db.WithBypass(ctx, pool, func(ctx context.Context, tx pgx.Tx) error {
+@@ -185,6 +194,14 @@ func handleLocation(ctx context.Context, pool *pgxpool.Pool, sess *session.Sessi
+ 				return err
+ 			}
+ 		}
++		recorded = recorded[:0] // the closure runs once, but keep it re-entrant
++		for _, ja := range jsAlarms {
++			id, err := db.InsertAlarmWithDetails(ctx, tx, sess.TenantID, sess.DeviceID, pos.Time, ja.Name(), ja.Severity(), jsatlDetails(ja))
++			if err != nil {
++				return err
++			}
++			recorded = append(recorded, recordedJSATL{id: id, info: ja})
++		}
+ 		// UpdateDeviceStatus also touches last_seen_at, so no separate
+ 		// TouchLastSeen round-trip is needed (see db/devices.go). STATUS is a
+ 		// mandatory JT/T 808-2019 field, so ignitionOn/powerConnected are
+@@ -192,11 +209,20 @@ func handleLocation(ctx context.Context, pool *pgxpool.Pool, sess *session.Sessi
+ 		return db.UpdateDeviceStatus(ctx, tx, sess.DeviceID, &ignitionOn, &powerConnected)
+ 	})
+ 	if err != nil {
++		forgetJSATL(sess.DeviceID, jsAlarms) // the terminal will resend: don't dedup it away
+ 		return reply{}, err
+ 	}
+ 	if len(alarms) > 0 {
+ 		log.Printf("jt808: %d alarm(s) from terminal=%s: %v", len(alarms), sess.TerminalID, alarmTypeNames(alarms))
+ 	}
++	// The alarms are committed now: ask the terminal for their photos/video.
++	if req := currentRequester(); req != nil {
++		for _, r := range recorded {
++			log.Printf("jt808: %s alarm %s from terminal=%s (level %d, %d attachment(s))",
++				r.info.Name(), r.id, sess.TerminalID, r.info.Level, r.info.Sign.Attachments)
++			req.RequestEvidence(ctx, sess, r.id, pos.Time, r.info)
++		}
++	}
+ 	return generalRespond(jtMsg, 0), nil
+ }
+ 
+diff --git a/device-server/testclient/simulate_alarm_attachment.py b/device-server/testclient/simulate_alarm_attachment.py
+new file mode 100644
+index 0000000..62ba151
+--- /dev/null
++++ b/device-server/testclient/simulate_alarm_attachment.py
+@@ -0,0 +1,234 @@
++"""
++Simulates an ADAS/DSM camera (T/JSATL 12-2017) raising a driver alarm WITH a
++photo, to test the whole "alert image in the dashboard" path without waiting
++for the real camera:
++
++    0x0200 (with DSM additional info 0x65)  ->  server records the alarm
++    server -> 0x9208 (where to upload)      ->  this script connects there
++    0x1210 / 0x1211 / file stream / 0x1212  ->  server stores the photo
++    server -> 0x9212 (upload complete)
++
++The picture then appears under the alarm in the dashboard (Notifications and
++the device panel). Like simulate.py it shares no code with the Go server.
++
++    python simulate_alarm_attachment.py --terminal 377077392614 \
++        --host 127.0.0.1 --port 8808 --attach-host 127.0.0.1
++
++--attach-host overrides the address the server announces in 0x9208 (useful
++when the announced PUBLIC_IP is not reachable from the machine running this
++script). The terminal must exist in `devices` and be active.
++"""
++import argparse
++import base64
++import socket
++import struct
++import time
++from datetime import datetime, timedelta, timezone
++
++from simulate import bcd_encode, build_frame, parse_reply, recv_frame
++
++STREAM_MAGIC = bytes([0x30, 0x31, 0x63, 0x64])
++
++# A small valid JPEG (320x180) used when --image is not given.
++DEFAULT_JPEG = base64.b64decode(
++"""
++/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
++UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
++T09PT09PT0//wAARCAC0AUADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUF
++BAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVW
++V1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi
++4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC
++AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVm
++Z2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq
++8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDlKKKK9M5BaKKKRSClpKWpKQUUUVIxaKKKTKQtFFFSygpaSlqWUFFFFJjQtFFFSUFLSUtS
++UFFFFIaFoooqShaKKKkoKKKKRSFoooqRhS0lLSZSClpKWpZSCiiipGLRRRSKQUtJS1JSKNFFFe+fPC0UUUikFLSUtSUgoooqRi0U
++UUmUhaKKKllBVyPTLyQR7IgTIVCrvXPzcLkZyAcjk8ciqdb9lfWcctpLc3CSeU8JVhEwkjCsu4MQMMoAOOp+706VLKMr7BdbLV/K
+++W7JEJyPnIO0/Tn1px067WdIDF+8edrdRuHMgIBHX/aHPTmtCLULVdMt42k/e20BMY2niQvJx+To2f8AZ9alOoWb6l9p+0BUg1KW
++6UFGzKrFSAOOD8nfHWobYzDkhkjSJ3XCyrvQ56jJX+ampjY3CmIOqJ5yb0LyKoI+pPH0NTyi3uLOxH2yKNoYSjoyvkHzHbsuOjDv
++Umo31veW7KkaRmKb9yBuyyEY5yT0CJ6dTSKIX0i8jaUOIFMTBHzcR/Kxzwfm6/KePamjTboxLIEQhlLKBKhZgCQSFzkjKnt2rRe7
++spptV3SW7LPeCWLzxIAy/vOfk5B+YdfWo4ri0ifTrk3UZNmhzEqvliJHYAZGMEEdTSGUILC5uIVliVCrOUXMiqWYAEgAnJ6jp60G
++wuwtsxhIF0xWHkfMQdpHtz61YgNtLptvFLdrC0VxI7AqxYqVjxjAxn5T1IrQn1e1uIvMZtsqK8sabT8sjSS8Z+jo2f8AZqRmUNMv
++PMlj8oB4naNlLqCWXqBz8xHtmoYraaaGWWNNyQgFzkcZ/nWy17ZyX108lwj20l3JKY3jbJUnhkYDIYj1x0Gc9qunXttbQRwyKjCd
++2E7ENmNSNoxg8kAse/WkUmzPmhkgcJKu1iquBnPDAMP0Iqx/Zl2J5IWjVHjQSPvkVQFJAzknHUgVamNlLe29w93E0Sxwq8e19x2o
++oYfdx1B71N/altNazSzxRee8LReT8+1/3qODnOf7/fsKRV2Z0+n3dvAZ5otsQk8vduBG7AbsfQg56VHdWs1ncNb3KbJVAJXIOMgE
++dPYit3+0rCSNYpZMxeYZdm04XCxbV6f7DJ+p9ayNUuFurwTK+/MMQY4x8wjUN+oNSxxbKlFFFSWFLSUtJlIKWkpallIKKKKkYtFF
++FIpBS0lLUlIo0UUV7588LRRRSKQUtJS1JSCiiipGLRRRSZSFoooqWUFLXU+Dp2ttP1m4jALxRK6huhIDnmo/+E21P/nhaf8AfDf/
++ABVebPF13WnTpU0+W2vNbdX7GiirXbOaorpf+E21P/nhaf8AfDf/ABVH/Ca6n/zwtP8Avhv/AIqj2+M/58r/AMC/4A7R7nN0V0n/
++AAmup/8APC0/74b/AOKo/wCE11P/AJ4Wn/fDf/FVPt8Z/wA+l/4F/wAAqy7nN0tdJ/wmup/88LT/AL4b/wCKo/4TXU/+eFp/3w3/
++AMVS9ti/+fS/8C/4A7I5uiuk/wCE01P/AJ4Wn/fDf/FUf8Jpqf8AzwtP++G/+Kpe2xf/AD6X/gX/AAB6HOUV0n/Caal/zwtP++G/
+++Ko/4TTUv+eFp/3w3/xVT7bF/wDPpf8AgX/AK0Ocoro/+E01L/nhaf8AfDf/ABVH/Caal/zwtP8Avhv/AIql7bF/8+l/4F/wBnOU
++V0f/AAmepf8APC0/74b/AOKqzrt7LqHhCzu5lRZJLjkICBxvHf6VDxVaMoqpTspO3xX/AEKRylFFFdowpaSlpMpBS0lLUspBRRRU
++jFooopFIKWkpakpFGiiivfPnhaKKKRSClpKWpKQUUUVIxaKKKTKQtFFFSyjpfC//ACBde/69/wD2V65uuk8L/wDIF17/AK9//ZXr
++m687Df7zX9Y/+ko0eyCiiiu5iQtFFFSUFLSUtSUFFFFIaFoooqShaKKKkoK6S9/5EPT/APr4P85K5uukvf8AkQ9P/wCvg/zkrhxv
++xUv8S/JlI5yiiiusYUtJS0mUgpaSlqWUgoooqRi0UUUikFLSUtSUijRRRXvnzwtFFFIpBS0lLUlIKKKKkYtFFFJlIWiiipZR0vhf
++/kC69/17/wDsr1zddJ4X/wCQLr3/AF7/APsr1zdedhv95r+sf/SUaPZBRRRXcxIWiiipKClpKWpKCiiikNC0UUVJQtFFFSUFdJe/
++8iHp/wD18H+clc3XSXv/ACIen/8AXwf5yVw434qX+Jfkykc5RRRXWMKWkpaTKQUtJS1LKQUUUVIxaKKKRSClpKWpKRRooor3z54W
++iiikUgpaSlqSkFFFFSMWiiikykLRRRUso6Xwv/yBde/69/8A2V65uuk8L/8AIF17/r3/APZXrm687Df7zX9Y/wDpKNHsgoooruYk
++LRRRUlBS0lLUlBRRRSGhaKKKkoWiiipKCukvf+RD0/8A6+D/ADkrm66S9/5EPT/+vg/zkrhxvxUv8S/JlI5yiiiusYUtJS0mUgpa
++SlqWUgoooqRi0UUUikFLSUtSUijRRRXvnzwtFFFIpBS0lLUlIKKKKkYtFFFJlIWiiipZR0vhf/kC69/17/8Asr1zddJ4X/5Auvf9
++e/8A7K9c3XnYb/ea/rH/ANJRo9kFFFFdzEhaKKKkoKWkpakoKKKKQ0LRRRUlC0UUVJQV0l7/AMiHp/8A18H+clc3XSXv/Ih6f/18
++H+clcON+Kl/iX5MpHOUUUV1jClpKWkykFLSUtSykFFFFSMWiiikUgpaSlqSkUaKKK98+eFooopFIKWkpakpBRRRUjFooopMpC0UU
++VLKOl8L/APIF17/r3/8AZXrm66Twv/yBde/69/8A2V65uvOw3+81/WP/AKSjR7IKKKK7mJC0UUVJQUtJS1JQUUUUhoWiiipKFooo
++qSgrpL3/AJEPT/8Ar4P85K5uukvf+RD0/wD6+D/OSuHG/FS/xL8mUjnKKKK6xhS0lLSZSClpKWpZSCiiipGLRRRSKQUtJS1JSKNF
++FFe+fPC0UUUikFLSUtSUgoooqRi0UUUmUhaKKKllHS+F/wDkC69/17/+yvXN10nhf/kC69/17/8Asr1zdedhv95r+sf/AElGj2QU
++UUV3MSFoooqSgpaSlqSgooopDQtFFFSULRRRUlBXSXv/ACIen/8AXwf5yVzddJe/8iHp/wD18H+clcON+Kl/iX5MpHOUUUV1jClp
++KWkykFLSUtSykFFFFSMWiiikUgpaSlqSkUaKKK98+eFooopFIKWkpakpBRRRUjFooopMpC0UUVLKOl8JyWv2LVba6u4bb7RGqK0j
++AdQ4yASM4zS/8I3pn/QyWn5L/wDF1zNLXnTwdT2sqlOo481rqyeyt1NFJWs0dL/wjemf9DJafkv/AMXR/wAI3pn/AEMdp+S//F1z
++VFL6tif+f7/8Bj/kO67HS/8ACN6Z/wBDHafkv/xdH/COaZ/0Mdp+S/8Axdc3RU/VsT/z/f8A4DH/ACKuux0v/COaZ/0Mdp+S/wDx
++dH/COaZ/0Mdp+S//ABdc1S0vq2J/5/P7o/5Duux0n/COaZ/0Mdp+S/8AxdH/AAjmmf8AQx2n5L/8XXN0Uvq2I/5/P7o/5Dujpf8A
++hHNN/wChjtPyX/4uj/hHNN/6GO0/Jf8A4uuboqfq2I/5/P7o/wCRR0n/AAjum/8AQxWn5L/8XR/wjum/9DFafkv/AMXXOUUvq+I/
++5/P7o/5DOj/4R3Tf+hitPyX/AOLqXXBaW3hi1sLe/guminyTGwzg7znAJ9a5eip+qVJSjKpUbs72sl+RSFooorsGFLSUtJlIKWkp
++allIKKKKkYtFFFIpBS0lLUlIo0UUV7588LRRRSKQUtJS1JSCiiipGLRRRSZSFoooqWUFLSUtSygooopMaFoooqSgpaSlqSgooopD
++QtFFFSULRRRUlBRRRSKQtFFFSMKWkpaTKQUtJS1LKQUUUVIxaKKKRSClpKWpKRRooor3z54WiiikUgpaKKkpBRRRUjFooopMpC0U
++UVLKClooqWUFFFFJjQtFFFSUFLRRUlBRRRSGhaKKKkoWiiipKCiiikUhaKKKkYUtFFJlIKWiipZSCiiipGLRRRSKQUtFFSUj/9k=
++"""
++)
++
++
++def bcd_time_gmt8(dt: datetime) -> bytes:
++    t = dt.astimezone(timezone(timedelta(hours=8)))
++    return bytes(int(f"{v:02d}", 16) for v in (t.year % 100, t.month, t.day, t.hour, t.minute, t.second))
++
++
++def alarm_item(terminal7: bytes, now: datetime, alarm_id: int, kind: int, attachments: int):
++    """Additional info 0x65 (DSM): 31 bytes of alarm data + 16 byte alarm sign."""
++    when = bcd_time_gmt8(now)
++    sign = terminal7.ljust(7, b"\x00") + when + bytes([1, attachments, 0])  # serial, attachments, reserved
++    assert len(sign) == 16
++    data = (
++        struct.pack(">IBBB", alarm_id, 1, kind, 2)  # id, flag=start, type, level 2
++        + bytes([0])  # fatigue level
++        + bytes(4)  # reserved
++        + bytes([35])  # speed km/h
++        + struct.pack(">H", 20)  # altitude
++        + struct.pack(">II", 22_543_210, 114_054_321)  # lat, lon
++        + when
++        + struct.pack(">H", 0)  # vehicle status
++        + sign
++    )
++    assert len(data) == 47
++    return sign, bytes([0x65, len(data)]) + data
++
++
++def location_body(now: datetime, extra: bytes) -> bytes:
++    return (
++        struct.pack(">II", 0, 0b11)  # alarm flags: none; status: ACC on + positioned
++        + struct.pack(">II", 22_543_210, 114_054_321)
++        + struct.pack(">HHH", 20, 350, 90)  # altitude, speed (0.1 km/h), direction
++        + bcd_time_gmt8(now)
++        + extra
++    )
++
++
++def read_until(sock, wanted, timeout=15.0):
++    """Reads frames until one with an ID in `wanted` arrives; returns it."""
++    end = time.time() + timeout
++    while time.time() < end:
++        msg_id, serial, phone, body = parse_reply(recv_frame(sock, timeout=max(0.5, end - time.time())))
++        if msg_id in wanted:
++            return msg_id, serial, body
++        print(f"   (ignoring 0x{msg_id:04x})")
++    raise TimeoutError(f"no message in {sorted(hex(w) for w in wanted)} within {timeout}s")
++
++
++def parse_9208(body: bytes):
++    k = body[0]
++    host = body[1 : 1 + k].decode()
++    tcp, udp = struct.unpack(">HH", body[1 + k : 5 + k])
++    sign = body[5 + k : 21 + k]
++    number = body[21 + k : 53 + k]
++    return host, tcp, sign, number
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, default=8808)
++    ap.add_argument("--terminal", required=True, help="jt808_terminal_id, up to 12 digits")
++    ap.add_argument("--attach-host", help="connect here instead of the address announced in 0x9208")
++    ap.add_argument("--image", help="JPEG file to upload instead of the built-in test picture")
++    ap.add_argument("--chunk", type=int, default=2000, help="bytes per file stream packet")
++    ap.add_argument("--lose-chunk", action="store_true", help="skip one chunk to exercise retransmission")
++    ap.add_argument("--kind", type=lambda x: int(x, 0), default=0x02, help="DSM alarm type (0x02 phone call)")
++    args = ap.parse_args()
++
++    jpeg = open(args.image, "rb").read() if args.image else DEFAULT_JPEG
++    phone = bcd_encode(args.terminal, 6)
++    serial = 0
++
++    def send(sock, msg_id, body):
++        nonlocal serial
++        serial += 1
++        sock.sendall(build_frame(msg_id, phone, serial, body))
++
++    sock = socket.create_connection((args.host, args.port), timeout=5.0)
++    reg = (
++        struct.pack(">HH", 0, 0) + b"SIMUL".ljust(5, b"\x00") + b"MC202-SIM".ljust(20, b"\x00")
++        + b"MC20201" + bytes([1]) + "SIM".encode("gbk")
++    )
++    send(sock, 0x0100, reg)
++    msg_id, _, body = read_until(sock, {0x8100})
++    if body[2] != 0:
++        raise SystemExit(f"registration rejected (result {body[2]}): is the terminal provisioned and active?")
++    send(sock, 0x0102, body[3:])
++    read_until(sock, {0x8001})
++    print("registered and authenticated")
++
++    now = datetime.now(timezone.utc)
++    sign, item = alarm_item(b"MC20201", now, alarm_id=int(time.time()) & 0xFFFF, kind=args.kind, attachments=1)
++    send(sock, 0x0200, location_body(now, item))
++    print("sent 0x0200 with a DSM alarm; waiting for the upload instruction (0x9208)...")
++    _, _, body = read_until(sock, {0x9208})
++    host, tcp, echoed_sign, number = parse_9208(body)
++    assert echoed_sign == sign, "server did not echo the alarm identification number"
++    print(f"0x9208: upload to {host}:{tcp}, alarm number {number.decode()}")
++    host = args.attach_host or host
++
++    up = socket.create_connection((host, tcp), timeout=5.0)
++    serial2 = 0
++
++    def send2(msg_id, body):
++        nonlocal serial2
++        serial2 += 1
++        up.sendall(build_frame(msg_id, phone, serial2, body))
++
++    def expect_ok(for_id):
++        _, _, b = read_until(up, {0x8001})
++        assert struct.unpack(">H", b[2:4])[0] == for_id, "reply is for another message"
++        assert b[4] == 0, f"server refused 0x{for_id:04x} (result {b[4]})"
++
++    name = f"00_65_6502_0_{number.decode()}.jpg".encode()
++    info = bytes([len(name)]) + name + struct.pack(">I", len(jpeg))
++    send2(0x1210, b"MC20201" + sign + number + bytes([0, 1]) + info)
++    expect_ok(0x1210)
++    send2(0x1211, bytes([len(name)]) + name + bytes([0]) + struct.pack(">I", len(jpeg)))
++    expect_ok(0x1211)
++
++    chunks = [(o, jpeg[o : o + args.chunk]) for o in range(0, len(jpeg), args.chunk)]
++    lost = None
++    if args.lose_chunk and len(chunks) > 2:
++        lost = chunks.pop(1)
++        print(f"deliberately skipping the chunk at offset {lost[0]}")
++    for off, data in chunks:
++        up.sendall(STREAM_MAGIC + name.ljust(50, b"\x00") + struct.pack(">II", off, len(data)) + data)
++    done = bytes([len(name)]) + name + bytes([0]) + struct.pack(">I", len(jpeg))
++    send2(0x1212, done)
++    while True:
++        _, _, b = read_until(up, {0x9212})
++        k = b[0]
++        result, count = b[1 + k + 1], b[1 + k + 2]
++        if result == 0:
++            print("0x9212: upload complete, the photo is stored")
++            break
++        gaps = [struct.unpack(">II", b[1 + k + 3 + 8 * i : 1 + k + 11 + 8 * i]) for i in range(count)]
++        print(f"0x9212: server asks for {gaps}; retransmitting")
++        for off, ln in gaps:
++            up.sendall(STREAM_MAGIC + name.ljust(50, b"\x00") + struct.pack(">II", off, ln) + jpeg[off : off + ln])
++        send2(0x1212, done)
++    up.close()
++    sock.close()
++    print("done: open the dashboard (Notifications, or the device panel) to see the picture")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/infra/.env.example b/infra/.env.example
+index 535920f..280681b 100644
+--- a/infra/.env.example
++++ b/infra/.env.example
+@@ -75,6 +75,15 @@ ALARM_CLIP_PUBLIC_BASE_URL=
+ # Max concurrent connections to public port 8083 (each upload may buffer up
+ # to 100MB in RAM). Empty = 200.
+ ALARM_CLIP_MAX_CONNECTIONS=
++
++# Alarm photos/video from ADAS/DSM cameras (HL M09-A / MC202, T/JSATL 12-2017).
++# After an alarm the server tells the camera to connect to
++# JT808_PUBLIC_IP:ALARM_MEDIA_PUBLIC_PORT and upload its pictures there; they
++# show up under the alarm in the dashboard. Open 8084/tcp like 8808/8081
++# (cloud firewall, router port-forward, or ufw). Empty = default 8084.
++ALARM_MEDIA_PUBLIC_PORT=
++# Largest single file accepted from a camera, in bytes (default 32 MiB).
++ALARM_MEDIA_MAX_BYTES=
+ # S3-compatible storage (e.g. Cloudflare R2) for video clips. Shared by
+ # device-server (uploads the .ts) and api (signs short-lived read URLs): same
+ # bucket and credentials in both services. Empty = the feature is disabled
+diff --git a/infra/docker-compose.yml b/infra/docker-compose.yml
+index e68275f..64de9d9 100644
+--- a/infra/docker-compose.yml
++++ b/infra/docker-compose.yml
+@@ -65,6 +65,11 @@ services:
+       JT1078_MAX_CONNECTIONS: ${JT1078_MAX_CONNECTIONS:-5000}
+       GT06_MAX_CONNECTIONS: ${GT06_MAX_CONNECTIONS:-5000}
+       ALARM_CLIP_MAX_CONNECTIONS: ${ALARM_CLIP_MAX_CONNECTIONS:-200}
++      # Alarm photo/video upload from ADAS/DSM cameras (T/JSATL 12-2017).
++      # The camera is told to connect to JT808_PUBLIC_IP:ALARM_MEDIA_PUBLIC_PORT.
++      ALARM_MEDIA_LISTEN_ADDR: ":8084"
++      ALARM_MEDIA_PUBLIC_PORT: ${ALARM_MEDIA_PUBLIC_PORT:-8084}
++      ALARM_MEDIA_MAX_BYTES: ${ALARM_MEDIA_MAX_BYTES:-33554432}
+       PG_MAX_CONNS: ${PG_MAX_CONNS:-16}
+       # Inside the compose network the host is the service name (postgres)
+       # and the port is the container port (5432), not the host-mapped 55432.
+@@ -134,6 +139,7 @@ services:
+       - "127.0.0.1:8082:8082"
+       - "${PUBLIC_BIND_HOST:-127.0.0.1}:5023:5023"
+       - "${PUBLIC_BIND_HOST:-127.0.0.1}:8083:8083"
++      - "${PUBLIC_BIND_HOST:-127.0.0.1}:8084:8084"
+     depends_on:
+       postgres:
+         condition: service_healthy
+diff --git a/infra/postgres/migrations/0056_alarm_media.sql b/infra/postgres/migrations/0056_alarm_media.sql
+new file mode 100644
+index 0000000..f721525
+--- /dev/null
++++ b/infra/postgres/migrations/0056_alarm_media.sql
+@@ -0,0 +1,70 @@
++-- 0056_alarm_media.sql
++--
++-- Photos / audio / video recorded by a terminal around an alarm and uploaded
++-- to the platform's alarm attachment server (JT/T 808 + T/JSATL 12-2017
++-- section 4.6: the ADAS/DSM "Su-biao" cameras). One row per received file.
++--
++-- The bytes are kept in the database on purpose: a self-hosted install has no
++-- object storage (R2) configured, and the files are small (a snapshot is some
++-- tens of KB, a short clip a few MB; the device server refuses anything over
++-- ALARM_MEDIA_MAX_BYTES). Deployments with a lot of video can move `data` to
++-- object storage later without changing the API, which only ever returns
++-- /alarms/{id}/media/{media_id}/content.
++--
++-- alarm_id/alarm_time carry NO foreign key: alarms is a hypertable and this
++-- schema never uses a hypertable as an FK target (same rule as
++-- alarm_video_clips, 0040). The device server writes the row right after
++-- inserting the alarm itself, and the API checks the alarm through alarms_v
++-- (security_barrier + RLS) before reading its media.
++
++CREATE TABLE alarm_media (
++    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
++    tenant_id    UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
++    device_id    UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
++    alarm_id     UUID NOT NULL,
++    alarm_time   TIMESTAMPTZ NOT NULL,
++    kind         TEXT NOT NULL CHECK (kind IN ('picture', 'audio', 'video', 'text', 'other')),
++    -- File name as sent by the terminal (untrusted: displayed, never used as a
++    -- path). <type>_<channel>_<alarm type>_<serial>_<alarm number>.<suffix>
++    file_name    TEXT NOT NULL CHECK (char_length(file_name) <= 100),
++    content_type TEXT NOT NULL CHECK (char_length(content_type) <= 100),
++    size_bytes   INTEGER NOT NULL CHECK (size_bytes >= 0),
++    data         BYTEA NOT NULL CHECK (octet_length(data) = size_bytes),
++    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
++    -- A terminal that retransmits a file must not create duplicates.
++    UNIQUE (alarm_id, file_name)
++);
++
++CREATE INDEX alarm_media_tenant_id_idx ON alarm_media (tenant_id);
++CREATE INDEX alarm_media_alarm_id_idx ON alarm_media (alarm_id);
++CREATE INDEX alarm_media_device_id_idx ON alarm_media (device_id, created_at DESC);
++
++CREATE FUNCTION enforce_alarm_media_tenant_matches_device() RETURNS TRIGGER AS $$
++BEGIN
++    IF NOT EXISTS (
++        SELECT 1 FROM devices WHERE id = NEW.device_id AND tenant_id = NEW.tenant_id
++    ) THEN
++        RAISE EXCEPTION 'alarm_media.tenant_id does not match the referenced device''s tenant';
++    END IF;
++    RETURN NEW;
++END;
++$$ LANGUAGE plpgsql;
++
++CREATE TRIGGER alarm_media_enforce_tenant_matches_device
++    BEFORE INSERT OR UPDATE ON alarm_media
++    FOR EACH ROW EXECUTE FUNCTION enforce_alarm_media_tenant_matches_device();
++
++ALTER TABLE alarm_media ENABLE ROW LEVEL SECURITY;
++ALTER TABLE alarm_media FORCE ROW LEVEL SECURITY;
++
++CREATE POLICY alarm_media_select ON alarm_media
++    FOR SELECT USING (app_bypass_rls() OR tenant_id = app_current_tenant_id());
++-- Only the device server (bypass) writes media; the API never inserts.
++CREATE POLICY alarm_media_insert ON alarm_media
++    FOR INSERT WITH CHECK (app_bypass_rls());
++-- No UPDATE / DELETE policy: evidence is immutable (rows disappear only with
++-- their tenant or device).
++
++GRANT SELECT, INSERT ON alarm_media TO app_user;
++
++COMMENT ON TABLE alarm_media IS 'Photos/audio/video the terminal uploaded as evidence of an alarm (T/JSATL 12-2017 attachment server). Written only by the device server.';
+diff --git a/web/src/components/AlarmMedia.tsx b/web/src/components/AlarmMedia.tsx
+new file mode 100644
+index 0000000..983bced
+--- /dev/null
++++ b/web/src/components/AlarmMedia.tsx
+@@ -0,0 +1,149 @@
++import { useEffect, useRef, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { api, type AlarmMediaItem } from "../lib/api";
++
++// Photos / audio / video an ADAS/DSM camera uploaded as evidence of an alarm.
++// The camera sends them seconds after the alarm (over its own 4G link), so a
++// recent alarm with no media yet is polled a few times before giving up.
++const POLL_MS = 10_000;
++const MAX_POLLS = 9;
++const RECENT_MS = 10 * 60_000;
++
++function Picture({ alarmId, item }: { alarmId: string; item: AlarmMediaItem }) {
++  const { t } = useTranslation();
++  const [url, setUrl] = useState<string | null>(null);
++  const [failed, setFailed] = useState(false);
++  const [big, setBig] = useState(false);
++
++  useEffect(() => {
++    let revoked = false;
++    let objectUrl: string | null = null;
++    api
++      .getAlarmMediaBlob(alarmId, item.id)
++      .then((b) => {
++        if (revoked) return;
++        objectUrl = URL.createObjectURL(b);
++        setUrl(objectUrl);
++      })
++      .catch(() => !revoked && setFailed(true));
++    return () => {
++      revoked = true;
++      if (objectUrl) URL.revokeObjectURL(objectUrl);
++    };
++  }, [alarmId, item.id]);
++
++  if (failed) return <p className="text-xs text-red-400">{t("alarm_media.failed")}</p>;
++  if (!url) return <div className="h-24 w-36 animate-pulse rounded-sm bg-surface-2" />;
++  return (
++    <>
++      <button type="button" onClick={() => setBig(true)} title={t("alarm_media.open")} className="block">
++        <img src={url} alt={item.file_name} className="h-24 w-auto rounded-sm border border-line object-cover" />
++      </button>
++      {big && (
++        <div
++          role="dialog"
++          aria-modal="true"
++          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
++          onClick={() => setBig(false)}
++        >
++          <img src={url} alt={item.file_name} className="max-h-full max-w-full rounded-sm" />
++          <button
++            type="button"
++            className="absolute right-4 top-4 rounded-sm bg-black/60 px-3 py-1 text-sm text-white"
++            onClick={() => setBig(false)}
++          >
++            {t("alarm_media.close")}
++          </button>
++        </div>
++      )}
++    </>
++  );
++}
++
++function DownloadLink({ alarmId, item, note }: { alarmId: string; item: AlarmMediaItem; note?: string }) {
++  const { t } = useTranslation();
++  const [busy, setBusy] = useState(false);
++  const download = async () => {
++    setBusy(true);
++    try {
++      const blob = await api.getAlarmMediaBlob(alarmId, item.id);
++      const a = document.createElement("a");
++      a.href = URL.createObjectURL(blob);
++      a.download = item.file_name;
++      a.click();
++      setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
++    } finally {
++      setBusy(false);
++    }
++  };
++  return (
++    <div className="text-xs">
++      <button type="button" disabled={busy} onClick={download} className="text-brand-300 underline">
++        {t("alarm_media.download")}: {item.file_name} ({Math.max(1, Math.round(item.size_bytes / 1024))} KB)
++      </button>
++      {note && <p className="text-ink-faint">{note}</p>}
++    </div>
++  );
++}
++
++export function AlarmMedia({ alarmId, alarmTime }: { alarmId: string; alarmTime?: string }) {
++  const { t } = useTranslation();
++  const [items, setItems] = useState<AlarmMediaItem[] | null>(null);
++  const [error, setError] = useState(false);
++  const polls = useRef(0);
++
++  useEffect(() => {
++    let cancelled = false;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    polls.current = 0;
++    const recent = alarmTime ? Date.now() - new Date(alarmTime).getTime() < RECENT_MS : false;
++
++    const load = async () => {
++      try {
++        const list = await api.listAlarmMedia(alarmId);
++        if (cancelled) return;
++        setItems(list);
++        setError(false);
++        if (list.length === 0 && recent && polls.current++ < MAX_POLLS) {
++          timer = setTimeout(load, POLL_MS);
++        }
++      } catch {
++        if (!cancelled) setError(true);
++      }
++    };
++    load();
++    return () => {
++      cancelled = true;
++      if (timer) clearTimeout(timer);
++    };
++  }, [alarmId, alarmTime]);
++
++  if (error) return <p className="text-xs text-red-400">{t("alarm_media.failed")}</p>;
++  if (items === null) return <p className="text-xs text-ink-faint">{t("alarm_media.loading")}</p>;
++  if (items.length === 0) {
++    const waiting = alarmTime ? Date.now() - new Date(alarmTime).getTime() < RECENT_MS : false;
++    return <p className="text-xs text-ink-faint">{waiting ? t("alarm_media.waiting") : t("alarm_media.none")}</p>;
++  }
++
++  const pictures = items.filter((i) => i.kind === "picture");
++  const others = items.filter((i) => i.kind !== "picture");
++  return (
++    <div className="space-y-2">
++      {pictures.length > 0 && (
++        <div className="flex flex-wrap gap-2">
++          {pictures.map((i) => (
++            <Picture key={i.id} alarmId={alarmId} item={i} />
++          ))}
++        </div>
++      )}
++      {others.map((i) => (
++        <DownloadLink
++          key={i.id}
++          alarmId={alarmId}
++          item={i}
++          note={i.kind === "video" ? t("alarm_media.video_note") : undefined}
++        />
++      ))}
++    </div>
++  );
++}
+diff --git a/web/src/components/DeviceDetailPanel.tsx b/web/src/components/DeviceDetailPanel.tsx
+index a3ab6bd..f613a7b 100644
+--- a/web/src/components/DeviceDetailPanel.tsx
++++ b/web/src/components/DeviceDetailPanel.tsx
+@@ -36,8 +36,9 @@ import { Alert, Badge, Button, Card, CardTitle, CollapsibleSection, Input, Toolt
+ import { CameraIcon, CloseIcon, HistoryIcon, IgnitionKeyIcon, RouteHistoryIcon } from "./icons";
+ import { SpeedGauge } from "./SpeedGauge";
+ import { CameraTile } from "./CameraTile";
++import { AlarmMedia } from "./AlarmMedia";
+ import { AlarmClipPlayer, CLIP_STATUS_LABEL, alarmCanHaveClip } from "./AlarmClipPlayer";
+-import { alarmTypeLabel } from "../lib/alarmLabels";
++import { alarmMayHaveMedia, alarmTypeLabel } from "../lib/alarmLabels";
+ import { useLiveBalance } from "../lib/liveUsage";
+ 
+ const severityTone: Record<AlarmSeverity, BadgeTone> = {
+@@ -227,6 +228,8 @@ function DeviceAlarmsPreview({
+                   )}
+                 </div>
+ 
++                {alarmMayHaveMedia(a.alarm_type) && <AlarmMedia alarmId={a.id} alarmTime={a.time} />}
++
+                 {alarmCanHaveClip(protocol, a.alarm_type) && (
+                   <div className="flex items-center gap-2 text-[11px]">
+                     {/*
+diff --git a/web/src/lib/alarmLabels.ts b/web/src/lib/alarmLabels.ts
+index 44cba69..790abcc 100644
+--- a/web/src/lib/alarmLabels.ts
++++ b/web/src/lib/alarmLabels.ts
+@@ -25,3 +25,9 @@ export function notificationTitleLabel(title: string): string {
+   const alarmType = title.slice(RAW_ALARM_TITLE_PREFIX.length);
+   return alarmTypeLabel(alarmType);
+ }
++
++// ADAS/DSM terminals (T/JSATL 12-2017) attach a photo or short video to their
++// alarms; only those alarm types are worth asking the API for media.
++export function alarmMayHaveMedia(alarmType: string): boolean {
++  return alarmType.startsWith('adas_') || alarmType.startsWith('dms_');
++}
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index c7ac03a..8bc92fd 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -678,6 +678,17 @@ export interface Alarm {
+   acknowledged_at: string | null;
+ }
+ 
++// Photos / audio / video a terminal uploaded as evidence of an ADAS/DSM alarm
++// (alarm_media, migration 0056). The bytes come from getAlarmMediaBlob.
++export interface AlarmMediaItem {
++  id: string;
++  kind: "picture" | "audio" | "video" | "text" | "other";
++  file_name: string;
++  content_type: string;
++  size_bytes: number;
++  created_at: string;
++}
++
+ // Retrieval of alarm-linked video clips (GT06/JC261) -- requested ON DEMAND,
+ // never automatic. The backend never returns "unsupported" today (it only exists
+ // in the DB CHECK for a future phase), but it is typed anyway.
+@@ -1244,6 +1255,9 @@ export const api = {
+     const s = q.toString();
+     return request<Alarm[]>(`/alarms${s ? `?${s}` : ""}`);
+   },
++  listAlarmMedia: (alarmId: string) => request<AlarmMediaItem[]>(`/alarms/${alarmId}/media`),
++  getAlarmMediaBlob: (alarmId: string, mediaId: string) =>
++    requestBlob(`/alarms/${alarmId}/media/${mediaId}/content`),
+   acknowledgeAlarm: (id: string) => request<void>(`/alarms/${id}/acknowledge`, { method: "POST" }),
+ 
+   requestAlarmClip: (alarmId: string) =>
+diff --git a/web/src/locales/en.json b/web/src/locales/en.json
+index 97472ac..9d6dce5 100644
+--- a/web/src/locales/en.json
++++ b/web/src/locales/en.json
+@@ -317,7 +317,23 @@
+     "geofence_enter": "Geofence Entry",
+     "geofence_exit": "Geofence Exit",
+     "geofence_dwell": "Geofence Dwell",
+-    "overspeed_limit": "Overspeed (Unit Limit)"
++    "overspeed_limit": "Overspeed (Unit Limit)",
++    "adas_forward_collision": "Forward collision warning",
++    "adas_lane_departure": "Lane departure",
++    "adas_vehicle_too_close": "Following too closely",
++    "adas_pedestrian_collision": "Pedestrian collision warning",
++    "adas_frequent_lane_change": "Frequent lane changes",
++    "adas_road_sign_out_of_limit": "Road sign limit exceeded",
++    "adas_obstacle": "Obstacle warning",
++    "adas_road_sign_recognition": "Road sign recognized",
++    "adas_active_capture": "ADAS snapshot",
++    "dms_fatigue": "Driver fatigue",
++    "dms_phone_call": "Phone use while driving",
++    "dms_smoking": "Smoking while driving",
++    "dms_distracted": "Distracted driving",
++    "dms_driver_abnormal": "Driver not detected / abnormal",
++    "dms_auto_capture": "Driver snapshot",
++    "dms_driver_change": "Driver changed"
+   },
+   "map": {
+     "connection_connecting": "Connecting…",
+@@ -695,5 +711,16 @@
+     "monitoring_description": "Minutes without reporting (position or heartbeat) before a device stops appearing as \"seen now\" on the map and listings. Applies to the entire platform, cameras and GPS alike.",
+     "map_description": "Map tile provider. \"Automatic\" is the expected state — each browser fails over to another provider when it detects real tile-loading errors. Forcing a specific provider here is a manual platform-wide override, intended only when a provider fails in a way that automatic detection doesn't cover.",
+     "users_title": "Users"
++  },
++  "alarm_media": {
++    "title": "Evidence",
++    "loading": "Loading photos...",
++    "waiting": "Waiting for the camera to upload its photos...",
++    "none": "No photos or video received for this alarm.",
++    "download": "Download",
++    "video_note": "Video from the camera is raw H.264; download it to play it in VLC.",
++    "open": "Open full size",
++    "close": "Close",
++    "failed": "Could not load the evidence."
+   }
+ }
+diff --git a/web/src/locales/es.json b/web/src/locales/es.json
+index efc6a17..3b28ddc 100644
+--- a/web/src/locales/es.json
++++ b/web/src/locales/es.json
+@@ -317,7 +317,23 @@
+     "geofence_enter": "Entrada a geocerca",
+     "geofence_exit": "Salida de geocerca",
+     "geofence_dwell": "Permanencia en geocerca",
+-    "overspeed_limit": "Exceso de velocidad (límite de la unidad)"
++    "overspeed_limit": "Exceso de velocidad (límite de la unidad)",
++    "adas_forward_collision": "Alerta de colisión frontal",
++    "adas_lane_departure": "Salida de carril",
++    "adas_vehicle_too_close": "Distancia de seguimiento insuficiente",
++    "adas_pedestrian_collision": "Alerta de colisión con peatón",
++    "adas_frequent_lane_change": "Cambios de carril frecuentes",
++    "adas_road_sign_out_of_limit": "Límite de señal excedido",
++    "adas_obstacle": "Alerta de obstáculo",
++    "adas_road_sign_recognition": "Señal de tráfico reconocida",
++    "adas_active_capture": "Captura ADAS",
++    "dms_fatigue": "Fatiga del conductor",
++    "dms_phone_call": "Uso del teléfono al conducir",
++    "dms_smoking": "Fumando al conducir",
++    "dms_distracted": "Conducción distraída",
++    "dms_driver_abnormal": "Conductor no detectado / anormal",
++    "dms_auto_capture": "Captura del conductor",
++    "dms_driver_change": "Cambio de conductor"
+   },
+   "map": {
+     "connection_connecting": "Conectando…",
+@@ -695,5 +711,16 @@
+     "monitoring_description": "Minutos sin reportar (posición o heartbeat) antes de que un dispositivo deje de verse como \"visto ahora\" en el mapa y los listados. Aplica a toda la plataforma, cámaras y GPS por igual.",
+     "map_description": "Proveedor de tiles del mapa. \"Automático\" es el estado esperado — cada navegador conmuta solo a otro proveedor si detecta errores reales cargando tiles. Forzar uno específico aquí es una anulación manual para toda la plataforma, pensada solo para cuando un proveedor falla de una forma que la detección automática no cubre.",
+     "users_title": "Usuarios"
++  },
++  "alarm_media": {
++    "title": "Evidencia",
++    "loading": "Cargando fotos...",
++    "waiting": "Esperando que la cámara suba sus fotos...",
++    "none": "No se recibieron fotos ni video de esta alarma.",
++    "download": "Descargar",
++    "video_note": "El video de la cámara es H.264 sin contenedor; descárgalo para verlo en VLC.",
++    "open": "Ver tamaño completo",
++    "close": "Cerrar",
++    "failed": "No se pudo cargar la evidencia."
+   }
+ }
+diff --git a/web/src/pages/Notifications.tsx b/web/src/pages/Notifications.tsx
+index a6e5270..6c5dc2e 100644
+--- a/web/src/pages/Notifications.tsx
++++ b/web/src/pages/Notifications.tsx
+@@ -6,8 +6,9 @@ import { useAuth } from "../lib/auth";
+ import { DeviceHealthPanel } from "../components/DeviceHealthPanel";
+ import { api, ApiError, type AlarmSeverity, type AlarmVideoClip, type DeviceProtocol, type Notification } from "../lib/api";
+ import { Alert, Button, Card, EmptyState, PageContainer, PageHeader } from "../components/ui";
++import { AlarmMedia } from "../components/AlarmMedia";
+ import { AlarmClipPlayer, clipStatusLabel, alarmCanHaveClip } from "../components/AlarmClipPlayer";
+-import { alarmTypeFromNotificationTitle, notificationTitleLabel } from "../lib/alarmLabels";
++import { alarmMayHaveMedia, alarmTypeFromNotificationTitle, notificationTitleLabel } from "../lib/alarmLabels";
+ 
+ const SEVERITY_COLOR: Record<AlarmSeverity, string> = { critical: "#f43f5e", warning: "#f5b83d", info: "#2f93ff" };
+ 
+@@ -258,6 +259,12 @@ export default function Notifications() {
+                         {relativeTime(n.created_at)}
+                       </p>
+ 
++                      {n.alarm_id && alarmMayHaveMedia(alarmTypeFromNotificationTitle(n.title) ?? "") && (
++                        <div className="mt-2">
++                          <AlarmMedia alarmId={n.alarm_id} alarmTime={n.created_at} />
++                        </div>
++                      )}
++
+                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                         {n.device_id && (
+                           <Button

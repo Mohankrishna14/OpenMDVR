@@ -1,0 +1,306 @@
+diff --git a/api/app/routers/alarms.py b/api/app/routers/alarms.py
+index 7036306..0d7536c 100644
+--- a/api/app/routers/alarms.py
++++ b/api/app/routers/alarms.py
+@@ -336,7 +336,7 @@ async def get_alarm_clip(
+ # Only these are ever served inline to a browser: they are what the camera
+ # produces and what the device server verified from the file's own bytes.
+ # Everything else (raw H.264, text, unknown) is a download, never rendered.
+-_INLINE_MEDIA_TYPES = frozenset({"image/jpeg", "image/png", "audio/wav"})
++_INLINE_MEDIA_TYPES = frozenset({"image/jpeg", "image/png", "audio/wav", "video/mp4"})
+ 
+ 
+ @router.get("/{alarm_id}/media", response_model=list[AlarmMediaOut])
+diff --git a/device-server/cmd/server/main.go b/device-server/cmd/server/main.go
+index a17a444..5e0bd76 100644
+--- a/device-server/cmd/server/main.go
++++ b/device-server/cmd/server/main.go
+@@ -47,6 +47,7 @@ func main() {
+ 	// video).
+ 	registry := session.NewRegistry()
+ 
++	jt808server.SetDeviceUTCOffsetMinutes(cfg.JT808DeviceUTCOffsetMinutes)
+ 	jt808Srv := jt808server.New(pool, registry, cfg.ListenAddr, cfg.MaxConnections)
+ 
+ 	// gt06Registry is GT06's own registry (not the JT808 one above), see the
+diff --git a/device-server/internal/alarmmedia/alarmmedia.go b/device-server/internal/alarmmedia/alarmmedia.go
+index 4f1a745..58a4f60 100644
+--- a/device-server/internal/alarmmedia/alarmmedia.go
++++ b/device-server/internal/alarmmedia/alarmmedia.go
+@@ -136,6 +136,8 @@ func contentType(name string, t byte, data []byte) string {
+ 		return "image/jpeg"
+ 	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
+ 		return "image/png"
++	case len(data) > 12 && string(data[4:8]) == "ftyp":
++		return "video/mp4"
+ 	case bytes.HasPrefix(data, []byte("RIFF")) && len(data) > 12 && string(data[8:12]) == "WAVE":
+ 		return "audio/wav"
+ 	}
+diff --git a/device-server/internal/config/config.go b/device-server/internal/config/config.go
+index 1231546..e833633 100644
+--- a/device-server/internal/config/config.go
++++ b/device-server/internal/config/config.go
+@@ -149,6 +149,10 @@ type Config struct {
+ 	R2SecretKey string
+ 	R2Bucket    string
+ 
++	// JT808DeviceUTCOffsetMinutes is the UTC offset of the terminals' clocks:
++	// 480 (GMT+8) per the standard; 330 for a camera left on India time.
++	JT808DeviceUTCOffsetMinutes int
++
+ 	// --- Alarm attachment server (T/JSATL 12-2017 section 4.6) ---
+ 
+ 	// AlarmMediaListenAddr is where cameras upload the photos/video of an
+@@ -202,6 +206,8 @@ func Load() (Config, error) {
+ 		R2SecretKey: os.Getenv("R2_SECRET_KEY"),
+ 		R2Bucket:    os.Getenv("R2_BUCKET"),
+ 
++		JT808DeviceUTCOffsetMinutes: getEnvInt("JT808_DEVICE_UTC_OFFSET_MINUTES", 480),
++
+ 		AlarmMediaListenAddr:     getEnv("ALARM_MEDIA_LISTEN_ADDR", ":8084"),
+ 		AlarmMediaPublicPort:     uint16(getEnvInt("ALARM_MEDIA_PUBLIC_PORT", 8084)),
+ 		AlarmMediaMaxBytes:       getEnvInt("ALARM_MEDIA_MAX_BYTES", 32<<20),
+diff --git a/device-server/internal/jsatl/jsatl.go b/device-server/internal/jsatl/jsatl.go
+index 1472a12..4517a1d 100644
+--- a/device-server/internal/jsatl/jsatl.go
++++ b/device-server/internal/jsatl/jsatl.go
+@@ -225,7 +225,18 @@ func trimTerminalID(b []byte) string {
+ // gmt8 is the fixed time zone of every time field of the standard.
+ var gmt8 = time.FixedZone("GMT+8", 8*60*60)
+ 
+-// bcdTime decodes YY-MM-DD-hh-mm-ss in BCD, GMT+8, to UTC.
++// deviceZone is the zone the terminal's clock fields are really in. The
++// standard says GMT+8, but some cameras (e.g. the MC202 sold outside China)
++// send their configured local time instead; SetDeviceOffset lets the server
++// follow. Call it once at start-up, before any parsing.
++var deviceZone = gmt8
++
++// SetDeviceOffset sets the UTC offset, in minutes, of the terminal clock.
++func SetDeviceOffset(minutes int) {
++	deviceZone = time.FixedZone("device", minutes*60)
++}
++
++// bcdTime decodes YY-MM-DD-hh-mm-ss in BCD, in the device zone, to UTC.
+ func bcdTime(b []byte) (time.Time, error) {
+ 	if len(b) != 6 {
+ 		return time.Time{}, errors.New("jsatl: BCD time needs 6 bytes")
+@@ -238,7 +249,7 @@ func bcdTime(b []byte) (time.Time, error) {
+ 		}
+ 		v[i] = hi*10 + lo
+ 	}
+-	t := time.Date(2000+v[0], time.Month(v[1]), v[2], v[3], v[4], v[5], 0, gmt8)
++	t := time.Date(2000+v[0], time.Month(v[1]), v[2], v[3], v[4], v[5], 0, deviceZone)
+ 	if t.Year() != 2000+v[0] || int(t.Month()) != v[1] || t.Day() != v[2] {
+ 		return time.Time{}, errors.New("jsatl: BCD time out of range")
+ 	}
+diff --git a/device-server/internal/jt808server/alarmext.go b/device-server/internal/jt808server/alarmext.go
+index 980969c..2d76ddf 100644
+--- a/device-server/internal/jt808server/alarmext.go
++++ b/device-server/internal/jt808server/alarmext.go
+@@ -179,3 +179,47 @@ func recordJSATLOnly(ctx context.Context, pool *pgxpool.Pool, sess *session.Sess
+ 	}
+ 	return true
+ }
++
++// SetDeviceUTCOffsetMinutes tells the server which UTC offset the terminals'
++// clocks use. JT/T 808 says GMT+8 (480, the default), but a camera configured
++// for another time zone sends its local time: with 480 every timestamp would
++// be wrong by the difference (India: set 330). Call once from main.
++func SetDeviceUTCOffsetMinutes(minutes int) {
++	cstOffset = time.FixedZone("CST", minutes*60)
++	jsatl.SetDeviceOffset(minutes)
++}
++
++// A condition that stays active (e.g. the SOS input, an overspeed) is
++// repeated by the terminal in every report -- one every 20 s here -- but it is
++// ONE event. A given alarm type of a device is recorded again only after it
++// has been absent from the reports for repeatQuiet.
++const repeatQuiet = 90 * time.Second
++
++var basicSeen = struct {
++	sync.Mutex
++	m map[string]time.Time
++}{m: map[string]time.Time{}}
++
++func suppressRepeatedAlarms(deviceID uuid.UUID, in []alarmEvent) []alarmEvent {
++	now := time.Now()
++	basicSeen.Lock()
++	defer basicSeen.Unlock()
++	if len(basicSeen.m) > 4096 {
++		for k, t := range basicSeen.m {
++			if now.Sub(t) > repeatQuiet {
++				delete(basicSeen.m, k)
++			}
++		}
++	}
++	var out []alarmEvent
++	for _, a := range in {
++		key := deviceID.String() + "/" + a.alarmType
++		last, seen := basicSeen.m[key]
++		basicSeen.m[key] = now // keeps a continuous condition "active"
++		if seen && now.Sub(last) < repeatQuiet {
++			continue
++		}
++		out = append(out, a)
++	}
++	return out
++}
+diff --git a/device-server/internal/jt808server/alarmext_test.go b/device-server/internal/jt808server/alarmext_test.go
+index c79565a..558c302 100644
+--- a/device-server/internal/jt808server/alarmext_test.go
++++ b/device-server/internal/jt808server/alarmext_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/binary"
+ 	"encoding/json"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/google/uuid"
+ )
+@@ -66,3 +67,41 @@ func TestDetailsJSON(t *testing.T) {
+ 		t.Fatalf("%v", m)
+ 	}
+ }
++
++func TestSuppressRepeatedAlarms(t *testing.T) {
++	dev := uuid.New()
++	sos := []alarmEvent{{alarmType: "emergency", severity: "critical"}}
++	if got := suppressRepeatedAlarms(dev, sos); len(got) != 1 {
++		t.Fatal("first emergency must be recorded")
++	}
++	for i := 0; i < 5; i++ {
++		if got := suppressRepeatedAlarms(dev, sos); len(got) != 0 {
++			t.Fatalf("repeat %d of a continuous alarm must be suppressed", i)
++		}
++	}
++	if got := suppressRepeatedAlarms(uuid.New(), sos); len(got) != 1 {
++		t.Fatal("another device is independent")
++	}
++	other := []alarmEvent{{alarmType: "over_speed", severity: "warning"}}
++	if got := suppressRepeatedAlarms(dev, other); len(got) != 1 {
++		t.Fatal("a different alarm type is a new alarm")
++	}
++	// the condition cleared for longer than the quiet period, then came back
++	basicSeen.Lock()
++	basicSeen.m[dev.String()+"/emergency"] = time.Now().Add(-2 * repeatQuiet)
++	basicSeen.Unlock()
++	if got := suppressRepeatedAlarms(dev, sos); len(got) != 1 {
++		t.Fatal("an alarm that returns after being absent must be recorded again")
++	}
++}
++
++func TestDeviceOffsetApplies(t *testing.T) {
++	defer SetDeviceUTCOffsetMinutes(480)
++	b := dsmBody(77, 1, 0x02) // item time 26-10-29 09:30:15 in the device zone
++	SetDeviceUTCOffsetMinutes(330)
++	as := newJSATLAlarms(uuid.New(), "t", b)
++	want := time.Date(2026, 10, 29, 4, 0, 15, 0, time.UTC) // 09:30:15 IST
++	if len(as) != 1 || !as[0].Time.Equal(want) {
++		t.Fatalf("got %v want %v", as, want)
++	}
++}
+diff --git a/device-server/internal/jt808server/handlers.go b/device-server/internal/jt808server/handlers.go
+index f66299a..c9ffd9a 100644
+--- a/device-server/internal/jt808server/handlers.go
++++ b/device-server/internal/jt808server/handlers.go
+@@ -161,7 +161,7 @@ func handleLocation(ctx context.Context, pool *pgxpool.Pool, sess *session.Sessi
+ 	if tsReason != "" {
+ 		log.Printf("jt808: %s terminal=%s", tsReason, sess.TerminalID)
+ 	}
+-	alarms := alarmsFromSignDetails(loc.AlarmSignDetails)
++	alarms := suppressRepeatedAlarms(sess.DeviceID, alarmsFromSignDetails(loc.AlarmSignDetails))
+ 	// ADAS/DSM alarms (T/JSATL 12-2017, additional info 0x64/0x65) are not
+ 	// decoded by go-jt808; see alarmext.go.
+ 	jsAlarms := newJSATLAlarms(sess.DeviceID, sess.TerminalID, jtMsg.Body)
+diff --git a/infra/docker-compose.yml b/infra/docker-compose.yml
+index 64de9d9..1ca00ea 100644
+--- a/infra/docker-compose.yml
++++ b/infra/docker-compose.yml
+@@ -59,6 +59,9 @@ services:
+         hard: ${DEVICE_SERVER_NOFILE:-65536}
+     environment:
+       JT808_LISTEN_ADDR: ":8808"
++      # UTC offset of the cameras' clocks in minutes: 480 = GMT+8 (the standard),
++      # 330 = India. A camera sending local time needs its own offset here.
++      JT808_DEVICE_UTC_OFFSET_MINUTES: ${JT808_DEVICE_UTC_OFFSET_MINUTES:-480}
+       # Capacity limits (safety caps, not design limits; see docs/scalability.md).
+       # All configurable in infra/.env; raise DEVICE_SERVER_NOFILE together with them.
+       JT808_MAX_CONNECTIONS: ${JT808_MAX_CONNECTIONS:-5000}
+diff --git a/infra/postgres/migrations/0057_alarm_media_mp4_type.sql b/infra/postgres/migrations/0057_alarm_media_mp4_type.sql
+new file mode 100644
+index 0000000..9532743
+--- /dev/null
++++ b/infra/postgres/migrations/0057_alarm_media_mp4_type.sql
+@@ -0,0 +1,12 @@
++-- 0057_alarm_media_mp4_type.sql
++--
++-- The first version of the alarm media feature labelled every camera video
++-- "video/h264". The MC202 actually sends MP4 files, which browsers play, so
++-- re-label the ones already stored by looking at the file itself (an MP4
++-- starts with an "ftyp" box at byte 5). New uploads are classified by the
++-- device server.
++UPDATE alarm_media
++   SET content_type = 'video/mp4'
++ WHERE kind = 'video'
++   AND content_type <> 'video/mp4'
++   AND substring(data FROM 5 FOR 4) = '\x66747970'::bytea;
+diff --git a/web/src/components/AlarmMedia.tsx b/web/src/components/AlarmMedia.tsx
+index 983bced..53577dc 100644
+--- a/web/src/components/AlarmMedia.tsx
++++ b/web/src/components/AlarmMedia.tsx
+@@ -60,6 +60,33 @@ function Picture({ alarmId, item }: { alarmId: string; item: AlarmMediaItem }) {
+   );
+ }
+ 
++function Video({ alarmId, item }: { alarmId: string; item: AlarmMediaItem }) {
++  const { t } = useTranslation();
++  const [url, setUrl] = useState<string | null>(null);
++  const [failed, setFailed] = useState(false);
++
++  useEffect(() => {
++    let revoked = false;
++    let objectUrl: string | null = null;
++    api
++      .getAlarmMediaBlob(alarmId, item.id)
++      .then((b) => {
++        if (revoked) return;
++        objectUrl = URL.createObjectURL(b);
++        setUrl(objectUrl);
++      })
++      .catch(() => !revoked && setFailed(true));
++    return () => {
++      revoked = true;
++      if (objectUrl) URL.revokeObjectURL(objectUrl);
++    };
++  }, [alarmId, item.id]);
++
++  if (failed) return <p className="text-xs text-red-400">{t("alarm_media.failed")}</p>;
++  if (!url) return <div className="h-32 w-56 animate-pulse rounded-sm bg-surface-2" />;
++  return <video src={url} controls playsInline preload="metadata" className="max-h-64 max-w-full rounded-sm border border-line bg-black" />;
++}
++
+ function DownloadLink({ alarmId, item, note }: { alarmId: string; item: AlarmMediaItem; note?: string }) {
+   const { t } = useTranslation();
+   const [busy, setBusy] = useState(false);
+@@ -126,7 +153,10 @@ export function AlarmMedia({ alarmId, alarmTime }: { alarmId: string; alarmTime?
+   }
+ 
+   const pictures = items.filter((i) => i.kind === "picture");
+-  const others = items.filter((i) => i.kind !== "picture");
++  const videos = items.filter((i) => i.kind === "video" && i.content_type === "video/mp4");
++  // Raw video the browser cannot play is a download; the camera's small
++  // telemetry/text file is not shown at all.
++  const others = items.filter((i) => (i.kind === "video" && i.content_type !== "video/mp4") || i.kind === "audio");
+   return (
+     <div className="space-y-2">
+       {pictures.length > 0 && (
+@@ -136,6 +166,9 @@ export function AlarmMedia({ alarmId, alarmTime }: { alarmId: string; alarmTime?
+           ))}
+         </div>
+       )}
++      {videos.map((i) => (
++        <Video key={i.id} alarmId={alarmId} item={i} />
++      ))}
+       {others.map((i) => (
+         <DownloadLink
+           key={i.id}

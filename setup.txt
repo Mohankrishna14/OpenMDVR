@@ -1,0 +1,40 @@
+for name in POSTGRES_SUPERUSER_PASSWORD APP_USER_PASSWORD ZLM_API_SECRET JWT_SECRET API_KEY_PEPPER; do
+    printf '%s=%s\n' "$name" "$(openssl rand -hex 32)"
+done
+
+
+cd ~/openmdvr
+
+cp infra/.env infra/.env.backup
+
+python3 - <<'PY'
+from pathlib import Path
+import secrets
+import re
+
+path = Path("infra/.env")
+content = path.read_text()
+
+names = [
+    "POSTGRES_SUPERUSER_PASSWORD",
+    "APP_USER_PASSWORD",
+    "ZLM_API_SECRET",
+    "JWT_SECRET",
+    "API_KEY_PEPPER",
+]
+
+for name in names:
+    value = secrets.token_hex(32)
+    pattern = rf"(?m)^{re.escape(name)}=.*$"
+    replacement = f"{name}={value}"
+
+    if re.search(pattern, content):
+        content = re.sub(pattern, lambda _: replacement, content)
+    else:
+        content += f"\n{replacement}\n"
+
+path.write_text(content)
+path.chmod(0o600)
+print("Required secrets saved to infra/.env")
+print("File permissions set to owner-only.")
+PY
